@@ -4,6 +4,18 @@ const workstreamIdPattern = /^dev_workstream_[0-9]{8}-[0-9]{6}_[a-f0-9]{12}$/u;
 const operationIdPattern = /^dev_operation_[a-f0-9]{32}$/u;
 const bootstrapIdPattern = /^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/u;
 const purposes = new Set(["primary", "experiment", "candidate"]);
+const policyKeyPrefix = "pi-standing-bootstrap-";
+const policyKeyPattern = /^pi-standing-bootstrap-([a-f0-9]{64})-[a-f0-9]{32}$/u;
+
+export const isReservedPiBootstrapKey = key => key?.startsWith(policyKeyPrefix) === true;
+export const piBootstrapPolicyDigest = key => policyKeyPattern.exec(key ?? "")?.[1];
+
+// Use the existing durable key instead of adding fields to the Journal intent
+// schema. Only authenticated production admission may use this namespace.
+export function bindPiBootstrapPolicyKey(key, intentId, principal, policyDigest) {
+  const binding = hashExecutionInput({ key, intentId, principal, policyDigest }).slice(0, 32);
+  return policyKeyPrefix + policyDigest + "-" + binding;
+}
 
 function fail(code) {
   const error = new Error(code);

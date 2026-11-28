@@ -9,7 +9,8 @@ import { createPiTaskPolicy } from "../../server/src/pi-task-authorization.mjs";
 import { createPiProductionExecutionController, assertPiManagedMcpCall } from "../../server/src/pi-production-execution-controller.mjs";
 import { createPiProductionRouteStore } from "../../server/src/pi-production-execution-route.mjs";
 import { createDevOperationJournalService } from "../../server/src/mcp-development-journal-tools.mjs";
-import { createExecutionIntent } from "../../server/src/pi-execution-contract.mjs";
+import { createExecutionIntent, hashExecutionInput, REQUIRED_DECISION_BOUNDARIES } from "../../server/src/pi-execution-contract.mjs";
+import { piBootstrapPolicyDigest } from "../../server/src/pi-workstream-bootstrap.mjs";
 
 const workspace = (w, s) => ({ project_id: "writer_workbench", workspace_id: "dev_workspace_" + w.repeat(24),
   workstream_id: "dev_workstream_20261125-010000_" + s.repeat(12), workspace_type: "isolated_worktree",
@@ -41,6 +42,7 @@ async function fixture(t) {
   const calls = [];
   const controller = () => createPiProductionExecutionController({ journal, route,
     authorizeTask: createPiTaskPolicy({ required: true, authorizeStanding: reader().authorize }),
+    selectBootstrapStandingPolicy: reader().selectForBootstrap,
     transport: { resolveWorkspace,
       queryOperation: () => assert.fail("no reconciliation expected"),
       callTool: async ({ name, arguments: args }) => {
@@ -269,4 +271,85 @@ test("automatic legacy binding is consulted only for verified absence of standin
   await assert.rejects(f.adapt(auto("corrupt-store", unrelated), authentication, oldBinding), { code: "PERMISSION_DENIED" });
   assert.equal(seen.length, 2);
   assert.deepEqual(f.calls, []);
+});
+
+const projectPlan = (overrides = {}) => ({
+  schema_version: 2, project_id: "writer_workbench", scope: "project_bootstrap", principal,
+  capabilities: ["filesystem.write", "filesystem.read"], expires_at_ms: null, ...overrides,
+});
+function bootstrapIntent(intent_id) {
+  const begin = { step_id: "begin", capability: "workspace.begin_workstream", input: { label: "R16 bootstrap fixture" },
+    idempotency_key: "begin-" + intent_id, depends_on: [] };
+  const isolate = { step_id: "isolate", capability: "workspace.create_isolated", input: {},
+    idempotency_key: "isolate-" + intent_id, depends_on: ["begin"] };
+  return createExecutionIntent({
+    schema_version: 1, bootstrap: true, intent_id, goal: "Register an isolated engineering workspace",
+    context: { project_id: "writer_workbench", workspace_id: "dev_workspace_shared_repository_v1", workstream_id: null },
+    requested_actions: [begin, isolate], constraints: [],
+    permissions: { read: false, workspace_create: true, write: false, tests: false, commit: false, integrate: false, push: false },
+    mutation_plan: [begin, isolate].map(action => ({ step_id: action.step_id, target: "bootstrap_workstream",
+      expected_change: "Register the exact workspace lifecycle", input_sha256: hashExecutionInput(action.input) })),
+    verification: { focused: [], affected: [], full: [] }, completion_conditions: ["Record durable workspace identity"],
+    decision_boundaries: [...REQUIRED_DECISION_BOUNDARIES],
+  });
+}
+
+test("one operator project approval covers multiple fresh workspaces while exact legacy scopes stay bounded", async t => {
+  const f = await fixture(t);
+  const legacy = await f.approve({ ...plan(), scopes: [scope(first)] });
+  const project = await f.approve(projectPlan());
+  const fresh = workspace("8", "9");
+  const prior = await f.adapt(source("legacy-after-project", first));
+  assert.equal(prior.standing_authorization.policy_id, legacy.policy_id);
+  assert.equal(await f.reader().selectForBootstrap("other"), undefined);
+  assert.equal(await f.reader().selectForBootstrap(principal), project.policy_sha256);
+  await assert.rejects(f.approve(projectPlan()), { code: "STANDING_POLICY_SCOPE_ALREADY_APPROVED" });
+  await assert.rejects(f.publisher.preview(projectPlan({ project_id: "different-project" })), { code: "INVALID_STANDING_POLICY_PLAN" });
+  await assert.rejects(f.adapt(source("existing-unbound", second)), { code: "PERMISSION_DENIED" });
+  const newWorkspaces = [second, fresh].map(ws => ({ ...ws, bootstrap_policy_sha256: project.policy_sha256 }));
+  for (const ws of newWorkspaces) f.contexts.set(ws.workspace_id, ws);
+  await assert.rejects(f.approve({ ...plan(), scopes: [scope(second)] }), { code: "STANDING_POLICY_SCOPE_ALREADY_APPROVED" });
+  for (const [index, ws] of newWorkspaces.entries()) {
+    const request = source("project-write-" + index, ws, { request_kind: "autonomous_engineering" });
+    const bound = await f.adapt(request);
+    assert.equal(bound.standing_authorization.policy_id, project.policy_id);
+    await f.reader().authorize(bound);
+    await assert.rejects(f.adapt(request, { ...authentication, principal: "other" }), { code: "PERMISSION_DENIED" });
+  }
+  const ws = newWorkspaces[0];
+  const existing = await f.adapt(source("revoke-project", ws));
+  await f.controller().submit(existing, { authentication });
+  await f.publisher.revoke(project.policy_id);
+  const replacement = await f.approve(projectPlan());
+  assert.equal(await f.reader().selectForBootstrap(principal), replacement.policy_sha256);
+  await assert.rejects(f.reader().authorize(existing), { code: "PERMISSION_DENIED" });
+  await assert.rejects(f.adapt(source("revoked-workspace", ws, { request_kind: "autonomous_engineering" }), authentication,
+    () => assert.fail("revoked matching project policy cannot fall back")), { code: "PERMISSION_DENIED" });
+  const result = await f.controller().execute(existing);
+  assert.equal(result.state.last_error.code, "PERMISSION_DENIED");
+  assert.equal(f.calls.length, 0);
+});
+
+test("bootstrap binds only an authenticated admission and replays the original policy across restart and revocation", async t => {
+  const f = await fixture(t);
+  const original = bootstrapIntent("authenticated-project");
+  const approved = await f.approve(projectPlan());
+  const admitted = await f.controller().submit(original, { authentication });
+  const key = admitted.intent.requested_actions[0].idempotency_key;
+  assert.equal(piBootstrapPolicyDigest(key), approved.policy_sha256);
+  const pending = await f.controller().discover();
+  assert.equal(pending[0].intent.requested_actions[0].idempotency_key, key);
+  await assert.rejects(f.controller().submit(admitted.intent, { authentication }), { code: "PERMISSION_DENIED" });
+  await assert.rejects(f.controller().submit(original, { authentication: { ...authentication, principal: "other" } }),
+    { code: "PERMISSION_DENIED" });
+  await assert.rejects(f.controller().submit(original), { code: "PERMISSION_DENIED" });
+  await f.publisher.revoke(approved.policy_id);
+  assert.equal((await f.controller().submit(original, { authentication })).state.operation_id, admitted.state.operation_id);
+  const after = bootstrapIntent("after-project-revocation");
+  assert.equal((await f.controller().submit(after, { authentication })).intent.requested_actions[0].idempotency_key,
+    after.requested_actions[0].idempotency_key);
+  const forged = { ...after, intent_id: "forged-project-bootstrap",
+    requested_actions: [{ ...after.requested_actions[0], idempotency_key: key }, after.requested_actions[1]] };
+  await assert.rejects(f.controller().submit(forged, { authentication }), { code: "PERMISSION_DENIED" });
+  await assert.rejects(f.controller().admit(forged), { code: "PERMISSION_DENIED" });
 });

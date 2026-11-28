@@ -8,6 +8,7 @@ import { markWorkstreamStaleBeforeWrite } from "./mcp-workstream-prewrite-failur
 import { controlledProcessEnvironment } from "./process-control.mjs";
 import { findWindowsPathLockOwners } from "./mcp-windows-lock-owner-diagnostics.mjs";
 import { projectPaths, projectRoot, resolveProjectPath } from "./project-paths.mjs";
+import { piBootstrapPolicyDigest } from "./pi-workstream-bootstrap.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -1060,10 +1061,14 @@ export function createDevWorkstreamRegistryService({
     if (resolvedRoot !== path.resolve(root)) throw new Error("Workspace Git top-level does not match the registered worktree root.");
     if (!gitSha1Pattern.test(currentHead)) throw new Error("Workspace HEAD is invalid.");
     if (branchName !== record.workspace.branch_name) throw new Error("Workspace branch no longer matches the registry mapping.");
+    const policyDigest = record.metadata?.pi_bootstrap_policy_sha256;
+    if (policyDigest !== undefined && policyDigest !== piBootstrapPolicyDigest(record.metadata.pi_bootstrap_id))
+      throw new Error("INVALID_PI_BOOTSTRAP_POLICY_BINDING");
     return {
       workspace_id: workspaceId,
       workstream_id: record.workstream_id,
       workspace_type: record.workspace.workspace_type,
+      ...(policyDigest === undefined ? {} : { bootstrap_policy_sha256: policyDigest }),
       root: resolvedRoot,
       branch: branchName,
       base_head: record.workspace.base_head,
@@ -1460,7 +1465,7 @@ export function createDevWorkstreamRegistryService({
     });
   }
 
-  async function beginBootstrap(input = {}) {
+  async function beginBootstrap(input = {}, { standingPolicyDigest } = {}) {
     const allowed = new Set([
       "bootstrap_id", "request_fingerprint_sha256", "label", "purpose",
       "parent_workstream_id", "depends_on", "declared_scope",
@@ -1470,6 +1475,8 @@ export function createDevWorkstreamRegistryService({
     if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/u.test(bootstrapId)) {
       throw new Error("bootstrap_id must be a stable bounded reconciliation key.");
     }
+    if (standingPolicyDigest !== piBootstrapPolicyDigest(bootstrapId))
+      throw new Error("INVALID_PI_BOOTSTRAP_POLICY_BINDING");
     const requestFingerprint = String(input.request_fingerprint_sha256 ?? "").toLowerCase();
     if (!/^[a-f0-9]{64}$/u.test(requestFingerprint)) {
       throw new Error("request_fingerprint_sha256 must be a SHA-256 digest.");
@@ -1493,7 +1500,8 @@ export function createDevWorkstreamRegistryService({
     return mutate("pi_workstream_bootstrap", async (registry) => {
       const existing = registry.workstreams.find((record) => record.metadata?.pi_bootstrap_id === bootstrapId);
       if (existing) {
-        if (existing.metadata?.pi_bootstrap_fingerprint !== requestFingerprint) {
+        if (existing.metadata?.pi_bootstrap_fingerprint !== requestFingerprint
+          || existing.metadata?.pi_bootstrap_policy_sha256 !== standingPolicyDigest) {
           const error = new Error("PI_BOOTSTRAP_KEY_CONFLICT");
           error.code = "PI_BOOTSTRAP_KEY_CONFLICT";
           throw error;
@@ -1538,6 +1546,7 @@ export function createDevWorkstreamRegistryService({
         metadata: {
           pi_bootstrap_id: bootstrapId,
           pi_bootstrap_fingerprint: requestFingerprint,
+          ...(standingPolicyDigest === undefined ? {} : { pi_bootstrap_policy_sha256: standingPolicyDigest }),
         },
       });
       assertAcyclic(registry);
@@ -1664,7 +1673,7 @@ export function createDevWorkstreamRegistryService({
       }
       if (Object.hasOwn(input, "metadata")) {
         const next=normalizeMetadata(input.metadata);
-        for(const key of ["pi_bootstrap_id","pi_bootstrap_fingerprint","pi_workspace_creation_key","pi_workspace_creation_fingerprint","pi_workspace_creation_revision"]) {
+        for(const key of ["pi_bootstrap_id","pi_bootstrap_fingerprint","pi_bootstrap_policy_sha256","pi_workspace_creation_key","pi_workspace_creation_fingerprint","pi_workspace_creation_revision"]) {
           if(Object.hasOwn(record.metadata,key)) {
             if(Object.hasOwn(next,key)&&next[key]!==record.metadata[key]) throw new Error("IMMUTABLE_PI_LIFECYCLE_IDENTITY");
             next[key]=record.metadata[key];

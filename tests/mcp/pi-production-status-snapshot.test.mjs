@@ -122,6 +122,16 @@ const transport={callTool:async()=>{throw Error('STATUS_MUST_NOT_DISPATCH');},
  queryOperation:async()=>({reconciliation_state:'unknown'})};
 const host=createPiProductionExecutionController({transport});
 const created=await host.admit(sourceIntent);
+const admissionTrace=[];const admissionListener=e=>admissionTrace.push(e);
+requestTraceChannel.subscribe(admissionListener);
+try {
+  const submitted=await runRequestTrace(randomUUID(),()=>host.submit({...sourceIntent,intent_id:'production-default-single-admission'}));
+  assert.equal(submitted.state.status,'CREATED');
+} finally {
+  requestTraceChannel.unsubscribe(admissionListener);
+}
+assert.equal(admissionTrace.filter(e=>e.stage==='journal.projection_read').length,1,'prepare and admission preflight share one verified read');
+assert.equal(admissionTrace.filter(e=>e.stage==='journal.projection_append').length,1,'admission still verifies and publishes through append');
 const trace=[];const listener=e=>trace.push(e);requestTraceChannel.subscribe(listener);
 let before;
 try{before=await runRequestTrace(randomUUID(),()=>host.inspectStatus({operation_id:created.state.operation_id,context}));}
@@ -167,6 +177,31 @@ test('one verified Journal snapshot preserves execution and route semantics',asy
   assert.equal(after.latest_sequence,before.latest_sequence);
   assert.equal(after.latest_event_hash,before.latest_event_hash);
   assert.equal(after.chain_verified,true);
+});
+
+test('prepared admission cannot replace newer Journal state or a rejected admission guard',async t=>{
+  const f=await fixture(t),input=intent('admission-snapshot-stale');
+  const verified=projectVerifiedPiJournalHistory((await f.journal.verify()).events);
+  const initialAdmissionHistory={events:verified.projections,latest:verified.latest};
+  const created=await f.host.admit(input);
+  const newState=await f.host.execute(input);
+  assert.equal(newState.state.status,'COMPLETED');
+
+  function store(admissionGuard){
+    return createPiReliableExecutionStore({journal:f.journal,initialAdmissionHistory,admissionGuard});
+  }
+  const later=await store(async({existing})=>{
+    assert.equal(existing.execution_projection.projection_hash,newState.projection_hash);
+  }).admit(input);
+  assert.equal(later.state.operation_id,created.state.operation_id);
+  assert.equal(later.projection_hash,newState.projection_hash);
+  await assert.rejects(store(async()=>{}).admit({...input,goal:'altered caller request'}),{code:'INTENT_ID_CONFLICT'});
+
+  const before=await f.journal.status();
+  await assert.rejects(store(async()=>{
+    throw Object.assign(new Error('PERMISSION_DENIED'),{code:'PERMISSION_DENIED'});
+  }).admit(intent('admission-still-guarded')),{code:'PERMISSION_DENIED'});
+  assert.equal((await f.journal.status()).latest_event_hash,before.latest_event_hash);
 });
 
 test('snapshot semantic projection rejects changed data even after physical verification',async t=>{
