@@ -2,7 +2,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { selectAffectedTestPlan } from "./affected-test-selector.mjs";
-import { collectCiRangeChangeEvidence } from "./ci-change-detection.mjs";
+import { collectCiRangeChangeEvidence, verifyCiCheckout } from "./ci-change-detection.mjs";
 import { runTestSteps } from "./test-runner-core.mjs";
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -22,10 +22,15 @@ function readFlag(name) {
   return process.argv[index + 1];
 }
 
+const baseSha = readFlag("--base");
+const headSha = readFlag("--head");
+const checkout = process.argv.includes("--candidate") ? await verifyCiCheckout({
+  projectRoot: rootDir, expectedCommit: readFlag("--candidate"), baseSha, headSha,
+}) : undefined;
 const evidence = await collectCiRangeChangeEvidence({
   projectRoot: rootDir,
-  baseSha: readFlag("--base"),
-  headSha: readFlag("--head"),
+  baseSha,
+  headSha: checkout?.commit_sha ?? headSha,
 });
 const plan = await selectAffectedTestPlan({
   projectRoot: rootDir,
@@ -37,6 +42,7 @@ console.log("CI affected change evidence:");
 console.log(JSON.stringify({
   base_sha: evidence.base_sha,
   head_sha: evidence.head_sha,
+  ...(checkout ? { pr_head_sha: checkout.parents[1], checkout } : {}),
   changed_paths: evidence.changed_paths,
 }, null, 2));
 console.log("CI affected test plan:");

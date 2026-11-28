@@ -28,6 +28,7 @@ assert.match(pr, /fetch-depth: 0/u);
 assert.match(pr, /node tests\/run-ci-affected\.mjs/u);
 assert.match(pr, /pull_request\.base\.sha/u);
 assert.match(pr, /pull_request\.head\.sha/u);
+assert.match(pr, /--candidate "\$\{\{ github\.sha \}\}"/u);
 assert.doesNotMatch(pr, /tests\/run-all\.mjs/u);
 
 const smoke = block("  cross-platform-smoke:\n", "  pi-sidecar-integration:\n");
@@ -69,6 +70,12 @@ assert.match(scheduled, /node tests\/run-all\.mjs/u);
 
 const manual = block("  manual-full:\n");
 assert.match(manual, /workflow_dispatch/u);
+assert.match(manual, /CI_EXPECTED_COMMIT: \$\{\{ inputs\.expected_commit \}\}/u);
+for (const fullJob of [main, scheduled, manual]) {
+  const verify = fullJob.indexOf("node tests/ci-change-detection.mjs");
+  assert.ok(verify >= 0 && verify < fullJob.indexOf("node tests/run-all.mjs"),
+    "Full CI must verify the tested commit and tree first.");
+}
 assert.match(manual, /node tests\/run-all\.mjs/u);
 assert.match(manual, /inputs\.mode == 'certification'/u);
 assert.match(manual, /character-memory-core-certification\.test\.mjs/u);
