@@ -1836,7 +1836,7 @@ const devWorkspaceExecutionProperties = Object.freeze({
 
 import {CAPABILITY_DEFINITIONS, verifyPiWorkspaceShellScope, WINDOWS_APPROVED_SCRIPT_ID} from "./pi-execution-contract.mjs";
 import {beginPiWorkstreamBootstrap} from "./mcp-development-workstream-tools.mjs";
-import {isPiManagedMcpCall,assertPiManagedMcpCall} from "./pi-production-execution-controller.mjs";
+import {isPiManagedMcpCall,assertPiManagedMcpCall,getPiManagedBootstrapBinding} from "./pi-production-execution-controller.mjs";
 import {getMcpOperationReconciliationContext as getPiBootstrapReconciliation} from "./mcp-operation-reconciliation-context.mjs";
 import {createPiRuntimeCapabilityMetadata,piRuntimeCapabilityAvailability} from "./pi-runtime-capability-metadata.mjs";
 const toolDefinitions = [
@@ -2290,7 +2290,8 @@ const toolDefinitions = [
         if(!context?.reconciliation_key) throw new Error("BOOTSTRAP_IDEMPOTENCY_REQUIRED");
         const {mode,...bootstrapArgs}=args;
         if(mode!=="shared")throw new Error("PI_BOOTSTRAP_REQUIRES_SHARED_MODE");
-        return jsonContent(await beginPiWorkstreamBootstrap({...bootstrapArgs,bootstrap_id:context.reconciliation_key,request_fingerprint_sha256:context.request_fingerprint_sha256}));
+        return jsonContent(await beginPiWorkstreamBootstrap({...bootstrapArgs,bootstrap_id:context.reconciliation_key,request_fingerprint_sha256:context.request_fingerprint_sha256},
+          {bootstrapBinding:getPiManagedBootstrapBinding()}));
       }
       return jsonContent(await dev_workspace_begin_workstream(args));
     },
@@ -5973,6 +5974,21 @@ const piProductionController = createPiProductionExecutionController({ transport
     return result.workspace ?? result;
   },
   validateCapabilityExpectation: args=>piCapabilityMetadata.validateExpectation(args),
+  verifyBootstrapOrigin: async ({step,fact,binding}) => {
+    if (!fact?.workstream_id || !fact?.workspace_id) return false;
+    const record = await dev_workspace_get_workstream({workstream_id:fact.workstream_id});
+    const metadata = record.metadata;
+    if (record.workstream_id!==fact.workstream_id || record.base_head!==fact.base_head
+      || metadata?.pi_bootstrap_operation_id!==binding.operation_id
+      || metadata?.pi_bootstrap_policy_sha256!==binding.policy_sha256) return false;
+    if (step.capability==="workspace.begin_workstream") {
+      return fact.workspace_id==="dev_workspace_shared_repository_v1"
+        && metadata.pi_bootstrap_id===step.idempotency_key;
+    }
+    return fact.workstream_id===step.arguments.workstream_id && fact.workspace_id===record.workspace_id
+      && metadata.pi_workspace_creation_key===step.idempotency_key
+      && metadata.pi_workspace_creation_bootstrap_operation_id===binding.operation_id;
+  },
   verifyScope: async ({context, step}) => {
     if(step.scope==="capability") return step.effect===false;
     if(step.scope==="bootstrap") return context.workstream_id===null && context.workspace_id==="dev_workspace_shared_repository_v1" && step.tool==="dev_workspace_begin_workstream";
@@ -6012,7 +6028,10 @@ const piProductionController = createPiProductionExecutionController({ transport
     return piLifecycleScopeVerifier({context, step});
   },
   requestTimeoutMs: 1800000, queryTimeoutMs: 300000,
-}, authorizeTask: createPiTaskPolicy({ authorizeStanding: piStandingAuthorizationReader.authorize }) });
+}, authorizeTask: createPiTaskPolicy({ authorizeStanding: piStandingAuthorizationReader.authorize }),
+  selectBootstrapStandingPolicy: process.env.NEXA_PI_REQUIRE_TASK_AUTHORIZATION === "1"
+    ? piStandingAuthorizationReader.selectForBootstrap : undefined,
+});
 async function callTool(params, authentication) {
   const name = params?.name;
   if(!workbenchTransportBoundary.isToolAllowed(name))throw new Error("GM_CONNECTION_TOOL_DENIED");

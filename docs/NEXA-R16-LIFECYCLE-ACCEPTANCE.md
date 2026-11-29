@@ -22,14 +22,20 @@ Do not expand the ordinary standing capability list into an unrestricted lifecyc
 | Read / modify | filesystem.read/list/write/patch | Existing independently approved scope binds; exact SHA mutation; no cross-scope paths; no task ID supplied by caller. |
 | Checkpoint | workspace.create_checkpoint | Snapshot, exact workspace and durable receipt. |
 | Focused verification | verification.focused / mcp_hermetic_core | Exact staged five-file manifest, isolated execution and cleanup; no substitution for broader gates. |
-| Full verification | verification.full | Identify separately authorized, isolation-compatible full-gate route; fail closed if unavailable. |
+| Affected and full verification | verification.affected / verification.full | GitHub uses the exact PR merge candidate for affected checks and a pinned commit for full checks. Protected local execution requires compatible isolated suites and currently reports both capabilities unavailable. |
 | Commit | git.commit | Positive real commit evidence, exact expectedHead, exact paths, provenance, clean candidate. |
 | Complete workstream | workspace.end_workstream | Correct revision and terminal outcome, retain history. |
-| Integration preparation | dev_workspace_integration_preflight | Existing server-owned candidate gate. Not currently represented in CAPABILITY_DEFINITIONS; design a typed managed route with no caller-selected branch/commit/command. |
-| Integration validation | dev_workspace_validate_integration | Existing fixed materialization/validation gate. Not currently represented in CAPABILITY_DEFINITIONS; design typed managed route bound to exact candidate ID/revision. |
+| Integration preparation | git.integration_preflight | Existing server-owned candidate gate. Record the actual source and target commits and the candidate revision. |
+| Integration validation | git.integration_validate | Local validation is bound to the exact candidate ID and revision. The protected dispatcher currently lacks a compatible path for the required integration suites. The GitHub PR route checks the exact merge candidate and records the provider result. |
 | Integration | git.integrate | Exact ready candidate, fresh heads/dependencies and protected integration guard. |
 | Push | git.push | Exact clean main, canonical destination and existing independent high-risk checks; no force or alternative transport. Test against disposable fixture remote only. |
 | Maintenance / deployment | windows.service.ensure_running / windows.powershell.run_approved | Existing independently approved service/script targets and host verification. Do not turn ordinary standing policy into elevation or approve scripts on behalf of operator. No live installation in CI. |
+
+## GitHub candidate evidence
+
+For PR acceptance, record the repository, PR, workflow run and attempt, required job conclusions, PR base, PR head, the tested merge commit and its tree. An updated base or head requires the relevant candidate checks again. If a manual full run is required before merging, set `expected_commit` and match the resulting tree to the candidate. After merge, verify the landed tree and the main regression independently.
+
+GitHub job conclusions stay in GitHub evidence. Local test, Journal and integration receipts require their respective local operations. The current Windows AppContainer stages fixed hermetic suites with bounded source inputs and a fixed Node entrypoint. The affected, full and integration suites also need host-dependent subprocess and network fixtures. Keep the local capabilities unavailable until an existing isolated path can run their complete required suite sets.
 
 ## Implementation order
 

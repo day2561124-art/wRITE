@@ -37,9 +37,11 @@ function output(event,events) {
 export function createPiReliableExecutionStore({journal={
   readExecutionProjections:readDevExecutionProjections,appendExecutionProjection:appendDevExecutionProjection,
   recoverExecutionPublication:recoverDevExecutionPublication,transitionExecutionProjection:transitionDevExecutionProjection},
-  clock=()=>new Date().toISOString(),isOwnerAlive=localOwnerAlive,admissionBinding,productionBinding,admissionGuard,isolationAuthority,recoverOnReadFailure=true}={}) {
+  clock=()=>new Date().toISOString(),isOwnerAlive=localOwnerAlive,admissionBinding,productionBinding,admissionGuard,
+  initialAdmissionHistory,bootstrapPolicyBinding,isolationAuthority,recoverOnReadFailure=true}={}) {
   if(typeof journal.readExecutionProjections!=="function"||typeof journal.appendExecutionProjection!=="function"
     ||typeof clock!=="function"||typeof isOwnerAlive!=="function"||typeof recoverOnReadFailure!=="boolean")reliableFailure("INVALID_STATE_STORE_BINDING");
+  let preparedAdmission = initialAdmissionHistory;
   async function history() {
     let events;
     try {events=await journal.readExecutionProjections();} catch(e) {
@@ -56,7 +58,7 @@ export function createPiReliableExecutionStore({journal={
   }
   async function publish(record,revision,verifiedEvents) {
     const event=await journal.appendExecutionProjection(record,{expected_revision:revision,validateHistory:validatePiExecutionHistory,
-      ...(revision===0?{admissionGuard}:{})});
+      ...(revision===0?{admissionGuard,bootstrapPolicyBinding}:{})});
     if(event.execution_projection?.projection_hash===record.projection_hash)
       return output(event,[...verifiedEvents,event]);
     const fresh=await history();
@@ -64,7 +66,12 @@ export function createPiReliableExecutionStore({journal={
   }
   async function admit(source,{retry_policy={max_attempts:3,base_delay_ms:250,max_delay_ms:5000},...options}={}) {
     const intent=createExecutionIntent(source),policy=validateRetryPolicy(retry_policy);
-    const {latest,events}=await history();
+    // The host may reuse its verified preparation snapshot for this preflight only.
+    // Append still checks the authoritative head and runs the admission guard
+    // under the publication lock. Dispatch checks fresh history.
+    const prepared = preparedAdmission;
+    preparedAdmission = undefined;
+    const {latest,events} = prepared ?? await history();
     const created=events.find(e=>e.execution_projection.intent.intent_id===intent.intent_id&&e.execution_projection.revision===1);
     if(created?.execution_projection.command?.production_binding&&typeof admissionGuard!=="function")reliableFailure("PRODUCTION_AUTHORITY_REQUIRED");
     if(created?.execution_projection.command?.canary_binding&&typeof admissionGuard!=="function")

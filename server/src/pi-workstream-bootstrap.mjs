@@ -4,6 +4,15 @@ const workstreamIdPattern = /^dev_workstream_[0-9]{8}-[0-9]{6}_[a-f0-9]{12}$/u;
 const operationIdPattern = /^dev_operation_[a-f0-9]{32}$/u;
 const bootstrapIdPattern = /^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/u;
 const purposes = new Set(["primary", "experiment", "candidate"]);
+const sha256Pattern = /^[a-f0-9]{64}$/u;
+
+export function validPiBootstrapPolicyBinding(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    && Object.keys(value).length === 2 && Object.hasOwn(value, "principal_sha256")
+    && Object.hasOwn(value, "policy_sha256")
+    && typeof value.principal_sha256 === "string" && sha256Pattern.test(value.principal_sha256)
+    && typeof value.policy_sha256 === "string" && sha256Pattern.test(value.policy_sha256);
+}
 
 function fail(code) {
   const error = new Error(code);

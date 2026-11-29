@@ -58,7 +58,7 @@ function timedRequest(callback,timeoutMs) {
   },timeoutMs);});
   return Promise.race([Promise.resolve().then(callback),timeout]).finally(()=>clearTimeout(timer));
 }
-export function createPiReliableMcpAdapter({callTool,queryOperation,resolveWorkspace,verifyScope,reconnect,
+export function createPiReliableMcpAdapter({callTool,queryOperation,resolveWorkspace,verifyScope,reconnect,verifyBootstrapOrigin,
   requestTimeoutMs=120000,longRequestTimeoutMs=requestTimeoutMs,queryTimeoutMs=30000,validateCapabilityExpectation}={}) {
   if(!Number.isSafeInteger(requestTimeoutMs)||requestTimeoutMs<1||requestTimeoutMs>1800000
     ||!Number.isSafeInteger(longRequestTimeoutMs)||longRequestTimeoutMs<requestTimeoutMs||longRequestTimeoutMs>8*60*60*1000
@@ -94,6 +94,11 @@ export function createPiReliableMcpAdapter({callTool,queryOperation,resolveWorks
         reliableFailure("PERMISSION_DENIED");
     }
   }
+  async function bootstrapOriginMatches(intent,step,fact) {
+    if (!verifyBootstrapOrigin || !intent.bootstrap
+      || !["workspace.begin_workstream","workspace.create_isolated"].includes(step.capability)) return true;
+    return await timedRequest(()=>verifyBootstrapOrigin({step,fact}),queryTimeoutMs)===true;
+  }
   async function execute(source,stepId,options={}) {
     const intent=createExecutionIntent(source),step=describe(intent,stepId,options);
     await guard(intent,step);
@@ -121,7 +126,9 @@ export function createPiReliableMcpAdapter({callTool,queryOperation,resolveWorks
     const integrationFailed = integrationPreparation(step.capability) &&
       !(deduped ? verifiedIntegration(step.capability, deduped.original_result, step.execution_context ?? intent.context, step.arguments)
         : facts.some(value => verifiedIntegration(step.capability, value, step.execution_context ?? intent.context, step.arguments)));
-    return {receipt:r,failed:failed||commitFailed||integrationFailed||(deduped&&deduped.reconciliation_state!=="completed")
+    const bootstrapFailed = !failed && !await bootstrapOriginMatches(intent,step,
+      deduped?.original_result ?? facts.find(value=>value?.workstream_id&&value?.workspace_id));
+    return {receipt:r,failed:failed||commitFailed||integrationFailed||bootstrapFailed||(deduped&&deduped.reconciliation_state!=="completed")
       ||(verification&&!(deduped?deduped.original_result?.passed===true:facts.some(x=>x?.passed===true))),
       error_code:failed||commitFailed?"TOOL_REPORTED_FAILURE":"VALIDATION_EVIDENCE_REQUIRED"};
   }
@@ -155,6 +162,8 @@ export function createPiReliableMcpAdapter({callTool,queryOperation,resolveWorks
         return {verdict:"unknown",code:"VALIDATION_EVIDENCE_REQUIRED",receipt};
       if(step.capability.startsWith("verification.")&&raw.original_result?.passed!==true)
         return {verdict:"unknown",code:"VALIDATION_EVIDENCE_REQUIRED"};
+      if(!await bootstrapOriginMatches(intent,step,raw.original_result))
+        return {verdict:"unknown",code:"VALIDATION_EVIDENCE_REQUIRED",receipt};
       return {verdict:"completed",receipt};
     }
     if (step.capability === "workspace.powershell_isolated" && raw.reconciliation_state === "no_effect"

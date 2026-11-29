@@ -11,20 +11,22 @@ import {createPiProductionRouteStore,validatePiProductionRouteHistory} from "./p
 import {readDevExecutionProjections,appendDevExecutionProjection,transitionDevExecutionProjection,recoverDevExecutionPublication,verifyDevJournal,
  beginDevJournalOperation,completeDevJournalOperation} from "./mcp-development-journal-tools.mjs";
 import {reliableFailure,stableJson} from "./pi-reliable-execution-state.mjs";
+import {validPiBootstrapPolicyBinding} from "./pi-workstream-bootstrap.mjs";
 const managed=new AsyncLocalStorage();
-export const isPiManagedMcpCall=()=>typeof managed.getStore()==="function";
+export const isPiManagedMcpCall=()=>typeof managed.getStore()?.authorizeDispatch==="function";
+export const getPiManagedBootstrapBinding=()=>managed.getStore()?.bootstrap;
 export const assertPiManagedMcpCall=async()=>{
- const authorizeDispatch=managed.getStore();
+ const authorizeDispatch=managed.getStore()?.authorizeDispatch;
  if(typeof authorizeDispatch==="function")await authorizeDispatch();
 };
-export const runPiManagedMcpCall=async(callback,authorizeDispatch)=>{
+export const runPiManagedMcpCall=async(callback,authorizeDispatch,bootstrap)=>{
  if(typeof authorizeDispatch!=="function")reliableFailure("DISPATCH_AUTHORITY_REQUIRED");
  await authorizeDispatch();
- return managed.run(authorizeDispatch,callback);
+ return managed.run({authorizeDispatch,bootstrap},callback);
 };
 export async function guardPiDirectExecution({route,tool,mutation=false,params={},auditFallback,resolveWorkspace,
  requireTaskAuthorization=process.env.NEXA_PI_REQUIRE_TASK_AUTHORIZATION==='1'}){
- const authorizeDispatch=managed.getStore();
+ const authorizeDispatch=managed.getStore()?.authorizeDispatch;
  if(typeof authorizeDispatch==="function"){await authorizeDispatch();return;}
  if(mutation&&requireTaskAuthorization)reliableFailure("PI_EXECUTION_INTENT_REQUIRED");
  const p=params._meta?.pi_fallback;
@@ -82,12 +84,19 @@ export function projectVerifiedPiJournalHistory(events){
   if(event.execution_projection!==undefined)projections.push(event);
   if(event.operation_type==="pi_production_route"&&event.stage==="operation_completed")routes.push(event);
  }
- validatePiExecutionHistory(projections);
+ const latest=validatePiExecutionHistory(projections);
  const route=validatePiProductionRouteHistory(routes);
- return {projections,routes,route,workerDeferrals:workerDeferrals(events)};
+ return {projections,latest,routes,route,workerDeferrals:workerDeferrals(events)};
+}
+function bootstrapPolicyOf(event){
+ const {bootstrap_policy_sha256,bootstrap_principal_sha256}=event?.result??{};
+ if(bootstrap_policy_sha256===undefined&&bootstrap_principal_sha256===undefined)return undefined;
+ const binding={policy_sha256:bootstrap_policy_sha256,principal_sha256:bootstrap_principal_sha256};
+ if(!event.execution_projection.intent.bootstrap||!validPiBootstrapPolicyBinding(binding))reliableFailure("CORRUPT_STATE");
+ return binding;
 }
 export function createPiProductionExecutionController({journal=defaultJournal,route=null,transport,retryPolicy,executionHook,pendingLimit=128,
- workerClock=Date.now,authorizeTask=createPiTaskPolicy()}={}){
+ workerClock=Date.now,authorizeTask=createPiTaskPolicy(),selectBootstrapStandingPolicy}={}){
   if(!Number.isSafeInteger(pendingLimit)||pendingLimit<1||pendingLimit>128)reliableFailure('INVALID_PENDING_LIMIT');
   const boundJournal=journal;
   // Avoid substituting the global Journal route for a test/client-supplied
@@ -113,13 +122,31 @@ export function createPiProductionExecutionController({journal=defaultJournal,ro
   return projectVerifiedPiJournalHistory(verified.events);
  }
  async function prepare(source,{readJournal=journal,events:inspectionEvents,routeEvents:inspectionRoutes,durable=false,standingAdmissionPrincipal}={}){
-  const intent=createExecutionIntent(source);if(intent.context.project_id!=="writer_workbench")reliableFailure("PERMISSION_DENIED");
+  const intent=createExecutionIntent(source);
+  if(intent.context.project_id!=="writer_workbench")reliableFailure("PERMISSION_DENIED");
   const combined=unifiedDefault&&inspectionEvents===undefined&&inspectionRoutes===undefined
    ?await unifiedSnapshot({recoverOnReadFailure:true}):null;
   const events=inspectionEvents??combined?.projections??await createPiReliableExecutionStore({journal}).readHistory();
   // Both unifiedSnapshot() and readHistory() fully validate Pi semantics.
   const routeEvents=inspectionRoutes??combined?.routes;
   const created=events.find(e=>e.execution_projection.intent.intent_id===intent.intent_id&&e.execution_projection.revision===1);
+  let bootstrapPolicyBinding=bootstrapPolicyOf(created);
+  if(durable&&intent.bootstrap){
+   const principalDigest=typeof standingAdmissionPrincipal==="string"&&standingAdmissionPrincipal
+     ?hashExecutionInput(standingAdmissionPrincipal):undefined;
+   if(bootstrapPolicyBinding&&bootstrapPolicyBinding.principal_sha256!==principalDigest)
+    reliableFailure("PERMISSION_DENIED");
+   if(!created&&principalDigest){
+    const policyDigest=await selectBootstrapStandingPolicy?.(standingAdmissionPrincipal);
+    if(policyDigest!==undefined){
+     bootstrapPolicyBinding={policy_sha256:policyDigest,principal_sha256:principalDigest};
+     if(!validPiBootstrapPolicyBinding(bootstrapPolicyBinding))reliableFailure("PERMISSION_DENIED");
+    }
+   }
+  }
+  const bootstrapDispatchBinding=created&&intent.bootstrap&&bootstrapPolicyBinding
+   ?Object.freeze({operation_id:created.execution_projection.state.operation_id,policy_sha256:bootstrapPolicyBinding.policy_sha256})
+   :undefined;
   const active=routeEvents?validatePiProductionRouteHistory(routeEvents):await traceSpan("journal.route_read",()=>route.inspect());
   if(created&&!created.execution_projection.command?.production_binding)reliableFailure("LEGACY_OPERATION_NOT_MIGRATED");
   if(!created&&active.mode!=="pi_default")reliableFailure("PRODUCTION_ROUTE_DISABLED");
@@ -136,22 +163,30 @@ export function createPiProductionExecutionController({journal=defaultJournal,ro
       &&matchingWorkerDeferral(deferrals,e.execution_projection)?.retry_after_ms!==null).length>=pendingLimit)
      reliableFailure('PI_DURABLE_QUEUE_FULL');
    if(existing){const first=history.find(e=>e.execution_projection.state.operation_id===existing.execution_projection.state.operation_id&&e.execution_projection.revision===1);
-    if(stableJson(first?.execution_projection.command.production_binding)!==stableJson(binding))reliableFailure("PRODUCTION_ENROLLMENT_CONFLICT");return;}
+    if(stableJson(first?.execution_projection.command.production_binding)!==stableJson(binding)
+      ||stableJson(bootstrapPolicyOf(first)??null)!==stableJson(bootstrapPolicyBinding??null))
+     reliableFailure("PRODUCTION_ENROLLMENT_CONFLICT");
+    return;}
    if(intent.standing_authorization!==undefined
      && standingAdmissionPrincipal!==intent.standing_authorization.principal)reliableFailure("PERMISSION_DENIED");
    await authorizeTask(intent);
    const current=validatePiProductionRouteHistory(allEvents.filter(e=>e.operation_type==="pi_production_route"&&e.stage==="operation_completed"));
    if(current.mode!=="pi_default"||current.revision!==binding.route_revision||current.route_hash!==binding.route_hash)reliableFailure("PRODUCTION_ROUTE_DISABLED");
   };
-  const store=createPiReliableExecutionStore({journal:readJournal,productionBinding:binding,admissionGuard});
-  const adapter=createPiReliableMcpAdapter({...transport,callTool:async (params,{authorizeDispatch,action}={})=>{
+  const initialAdmissionHistory=durable&&combined?{events:combined.projections,latest:combined.latest}:undefined;
+  const store=createPiReliableExecutionStore({journal:readJournal,productionBinding:binding,admissionGuard,
+    initialAdmissionHistory,bootstrapPolicyBinding});
+  const verifyBootstrapOrigin=bootstrapDispatchBinding
+   ? request=>transport.verifyBootstrapOrigin?.({...request,binding:bootstrapDispatchBinding})
+   : undefined;
+  const adapter=createPiReliableMcpAdapter({...transport,verifyBootstrapOrigin,callTool:async (params,{authorizeDispatch,action}={})=>{
    if((await route.inspect()).mode!=="pi_default")reliableFailure("PERMISSION_DENIED");
    if(typeof authorizeDispatch!=="function")reliableFailure("DISPATCH_AUTHORITY_REQUIRED");
-   await authorizeDispatch();
+   // runPiManagedMcpCall already checks dispatch authority before entering the scope.
    if(intent.standing_authorization===undefined)return runPiManagedMcpCall(async()=>{
     await authorizeTask(intent,[action]);
     return transport.callTool(params);
-   },authorizeDispatch);
+   },authorizeDispatch,bootstrapDispatchBinding);
    const authorizeBoundDispatch=async()=>{
     await authorizeDispatch();
     // Revalidate policy on every managed-call gate as well as initial

@@ -17,6 +17,10 @@ on:
         options:
           - full
           - certification
+      expected_commit:
+        description: Optional exact commit SHA for this full validation run
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -45,6 +49,7 @@ jobs:
           node tests/run-ci-affected.mjs
           --base "${{ github.event.pull_request.base.sha }}"
           --head "${{ github.event.pull_request.head.sha }}"
+          --candidate "${{ github.sha }}"
 
   cross-platform-smoke:
     if: github.event_name == 'pull_request' || github.event_name == 'push'
@@ -158,6 +163,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@v7
@@ -165,6 +171,8 @@ jobs:
           node-version: 24
           package-manager-cache: false
       - run: npm ci
+      - name: Verify tested commit and tree
+        run: node tests/ci-change-detection.mjs
       - run: node tests/run-all.mjs
 
   scheduled-full:
@@ -187,6 +195,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@v7
@@ -194,6 +203,8 @@ jobs:
           node-version: ${{ matrix.node }}
           package-manager-cache: false
       - run: npm ci
+      - name: Verify tested commit and tree
+        run: node tests/ci-change-detection.mjs
       - name: Resolve scheduled selector-audit base
         if: matrix.selector_audit == true
         shell: bash
@@ -247,6 +258,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@v7
@@ -254,6 +266,10 @@ jobs:
           node-version: ${{ matrix.node }}
           package-manager-cache: false
       - run: npm ci
+      - name: Verify tested commit and tree
+        env:
+          CI_EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+        run: node tests/ci-change-detection.mjs
       - run: node tests/run-all.mjs
       - name: Explicit certification audit
         if: inputs.mode == 'certification'

@@ -2,7 +2,8 @@ import { spawnSync } from "node:child_process";
 import { createHash, createPublicKey } from "node:crypto";
 import { closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
 import path from "node:path";
-import { createProtectedIndependentCandidateGate } from "./mcp-independent-verification-host.mjs";
+import { createIndependentCandidateEvidenceGate } from "./mcp-independent-verification-candidate.mjs";
+import { createIndependentReceiptReader } from "./mcp-independent-verification-receipt-store.mjs";
 
 // Opt-in consumer only. A protected operator launch configuration supplies the
 // exact manifest hash after independent enrollment/ACL review. No request,
@@ -105,12 +106,11 @@ export function createPinnedIndependentConsumerBinding({ directory, manifestSha2
     return {cfg,key};
   }
   const {cfg,key}=check();
-  const gate=createProtectedIndependentCandidateGate({policy:cfg.policy,pinnedPublicKey:key,receiptRoot,
-    assertReceiptDirectory: async ({directory:actual,role})=>{
-      if (role!=="consumer" || !samePath(actual,receiptRoot)) return false;
-      try { check(); return true; } catch { return false; }
-    },clock});
-  return gate;
+  const readEnvelope=createIndependentReceiptReader({root:receiptRoot,assertProtectedDirectory:async({directory:actual,role})=>{
+    if (role!=="consumer" || !samePath(actual,receiptRoot)) return false;
+    try { check(); return true; } catch { return false; }
+  }});
+  return createIndependentCandidateEvidenceGate({policy:cfg.policy,pinnedPublicKey:key,readEnvelope,clock});
 }
 
 // Existing unmanaged/local behavior is preserved unless the protected host
