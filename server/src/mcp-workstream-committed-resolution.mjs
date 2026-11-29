@@ -73,7 +73,8 @@ export async function inspectWorkstreamCommittedResolution(root,started,terminal
     ['mcp-development-workstream-tools.mjs','1a1a5a0e6bf9ec9a1bbfd505c3b4189a79153a87b964965fba5e33ba0c189bc3'],
     ['file-transactions.mjs','8245ed446c6a5731c4a48ee4edd6ae1014b1a244456e18dd3b92a1386a773845'],
   ]){const observed=sha((await read('server/src/'+file)).toString('utf8').replaceAll('\r\n','\n'));
-    if(observed!==hash&&!(file==='mcp-development-workstream-tools.mjs'&&observed==='e492e273eb53c5f5d9535521eea1bda209d2d58eb8de43b8be2ffd0e7509f5a1'))fail();}
+    if(observed!==hash&&!(file==='mcp-development-workstream-tools.mjs'&&['e492e273eb53c5f5d9535521eea1bda209d2d58eb8de43b8be2ffd0e7509f5a1',
+      '6940254a093ce8798e42dfd71e6e2da1bae2f52195ba34c4395daa22665808a8'].includes(observed)))fail();}
   const {validatePiExecutionHistory}=await import('./pi-execution-state-store.mjs');
   validatePiExecutionHistory(events.filter(e=>e.execution_projection&&e.stage==='operation_completed'));
   const bytes=await read(registryPath);if(sha(bytes)!==input.registry_sha256)fail();

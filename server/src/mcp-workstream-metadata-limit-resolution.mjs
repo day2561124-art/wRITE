@@ -3,7 +3,11 @@
 import{createHash}from'node:crypto';import{lstat,readFile,readdir,realpath}from'node:fs/promises';import path from'node:path';
 import{fingerprintMcpMutationRequest}from'./mcp-operation-reconciliation-context.mjs';
 export const WORKSTREAM_METADATA_LIMIT_RESOLUTION='workstream_metadata_limit_before_write';
-const sourcePin='e492e273eb53c5f5d9535521eea1bda209d2d58eb8de43b8be2ffd0e7509f5a1',transactionPin='8245ed446c6a5731c4a48ee4edd6ae1014b1a244456e18dd3b92a1386a773845',message='metadata must contain at most 16 properties.';
+const sourcePins = new Set([
+  'e492e273eb53c5f5d9535521eea1bda209d2d58eb8de43b8be2ffd0e7509f5a1',
+  '6940254a093ce8798e42dfd71e6e2da1bae2f52195ba34c4395daa22665808a8',
+]);
+const transactionPin='8245ed446c6a5731c4a48ee4edd6ae1014b1a244456e18dd3b92a1386a773845',message='metadata must contain at most 16 properties.';
 const sha=x=>createHash('sha256').update(x).digest('hex'),digest=/^[a-f0-9]{64}$/,txPattern=/^TX-\d{8}-\d{9}-[A-F0-9]{8}$/,stable=v=>JSON.stringify(v,(_,x)=>x&&typeof x==='object'&&!Array.isArray(x)?Object.fromEntries(Object.keys(x).sort().map(k=>[k,x[k]])):x),within=(v,a,b)=>Number.isFinite(Date.parse(v))&&Date.parse(v)>=Date.parse(a)&&Date.parse(v)<=Date.parse(b),fail=()=>{throw Error('UNSAFE_WORKSTREAM_METADATA_LIMIT_RESOLUTION');};
 export function validateWorkstreamMetadataLimitResolution(events,input){
  const own=events.filter(e=>e.operation_id===input.operation_id),started=own.find(e=>e.stage==='operation_started'),terminal=own.find(e=>e.stage!=='operation_started'),r=input.original_request;
@@ -12,7 +16,7 @@ export function validateWorkstreamMetadataLimitResolution(events,input){
   ||terminal.event_hash!==input.expected_terminal_hash||started.request_fingerprint_sha256!==input.request_fingerprint_sha256
   ||!r||Object.keys(r).sort().join(',')!=='declared_scope,expected_revision,metadata,state,workstream_id'||r.workstream_id!==started.workstream_id||r.state!=='active'||!Array.isArray(r.declared_scope)||!r.declared_scope.length||r.declared_scope.some(p=>typeof p!=='string')
   ||!Number.isSafeInteger(r.expected_revision)||r.expected_revision<1||input.observed_workstream_revision!==r.expected_revision||!r.metadata||Array.isArray(r.metadata)||typeof r.metadata!=='object'||Object.keys(r.metadata).length<=16
-  ||fingerprintMcpMutationRequest(started.tool_name,r)!==input.request_fingerprint_sha256||input.source_contract_sha256!==sourcePin
+  ||fingerprintMcpMutationRequest(started.tool_name,r)!==input.request_fingerprint_sha256||!sourcePins.has(input.source_contract_sha256)
   ||![input.transaction_id,input.audit_transaction_id].every(x=>txPattern.test(x??''))||![input.transaction_sha256,input.audit_transaction_sha256,input.audit_line_sha256,input.registry_sha256].every(x=>digest.test(x??''))
   ||started.diagnostic?.hostname!==terminal.diagnostic?.hostname||started.diagnostic?.owner_pid!==terminal.diagnostic?.owner_pid
   ||!Number.isFinite(Date.parse(started.timestamp))||!within(terminal.timestamp,started.timestamp,new Date(Date.parse(started.timestamp)+120000).toISOString())
@@ -22,7 +26,8 @@ export function validateWorkstreamMetadataLimitResolution(events,input){
 }
 export async function inspectWorkstreamMetadataLimitResolution(root,started,terminal,input){
  const base=await realpath(root),read=async(relative,max=4*1024*1024)=>{let current=base;const parts=relative.split('/');if(parts.some(p=>!p||p==='.'||p==='..'))fail();for(const[i,p]of parts.entries()){current=path.join(current,p);const info=await lstat(current);if(info.isSymbolicLink()||(i<parts.length-1?!info.isDirectory():!info.isFile()||info.size>max))fail();}return readFile(current);};
- if(sha((await read('server/src/mcp-development-workstream-tools.mjs')).toString().replaceAll('\r\n','\n'))!==sourcePin||sha((await read('server/src/file-transactions.mjs')).toString().replaceAll('\r\n','\n'))!==transactionPin)fail();
+ if(!sourcePins.has(input.source_contract_sha256)
+   ||sha((await read('server/src/mcp-development-workstream-tools.mjs')).toString().replaceAll('\r\n','\n'))!==input.source_contract_sha256||sha((await read('server/src/file-transactions.mjs')).toString().replaceAll('\r\n','\n'))!==transactionPin)fail();
  const registryPath='data/outputs/logs/development_runtime/workstream_registry.json',bytes=await read(registryPath);if(sha(bytes)!==input.registry_sha256)fail();const registry=JSON.parse(bytes),{schema_version,revision,updated_at,workstreams}=registry;
  if(schema_version!==1||!Array.isArray(workstreams)||sha(JSON.stringify({schema_version,revision,updated_at,workstreams}))!==registry.checksum_sha256)fail();
  const records=workstreams.filter(w=>w.workstream_id===input.original_request.workstream_id),w=records[0];if(records.length!==1||w.revision!==input.observed_workstream_revision||w.workspace_id!==started.workspace_id||!Number.isFinite(Date.parse(w.updated_at))||Date.parse(w.updated_at)>=Date.parse(started.timestamp))fail();
