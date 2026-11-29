@@ -176,7 +176,10 @@ export function createPiProductionExecutionController({journal=defaultJournal,ro
   const initialAdmissionHistory=durable&&combined?{events:combined.projections,latest:combined.latest}:undefined;
   const store=createPiReliableExecutionStore({journal:readJournal,productionBinding:binding,admissionGuard,
     initialAdmissionHistory,bootstrapPolicyBinding});
-  const adapter=createPiReliableMcpAdapter({...transport,callTool:async (params,{authorizeDispatch,action}={})=>{
+  const verifyBootstrapOrigin=bootstrapDispatchBinding
+   ? request=>transport.verifyBootstrapOrigin?.({...request,binding:bootstrapDispatchBinding})
+   : undefined;
+  const adapter=createPiReliableMcpAdapter({...transport,verifyBootstrapOrigin,callTool:async (params,{authorizeDispatch,action}={})=>{
    if((await route.inspect()).mode!=="pi_default")reliableFailure("PERMISSION_DENIED");
    if(typeof authorizeDispatch!=="function")reliableFailure("DISPATCH_AUTHORITY_REQUIRED");
    // runPiManagedMcpCall already checks dispatch authority before entering the scope.
