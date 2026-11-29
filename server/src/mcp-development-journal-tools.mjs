@@ -17,6 +17,7 @@ import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import {traceSpan} from "./mcp-request-tracing.mjs";
+import {validPiBootstrapPolicyBinding} from "./pi-workstream-bootstrap.mjs";
 import { promisify } from "node:util";
 import { controlledProcessEnvironment, redactProcessOutput } from "./process-control.mjs";
 import {ISOLATION_RESOLUTION,ISOLATION_RESOLUTION_TOOL,inspectIsolationEvidence,validateIsolationResolution,isolationTarget,assertIsolationOwnerDead,isolationJson} from './mcp-workspace-isolation-resolution.mjs';
@@ -1603,10 +1604,14 @@ export function createDevOperationJournalService({
   }
 
   async function appendExecutionProjectionInternal(value, { expected_revision, validateHistory, admissionGuard,
-    recoverOnReadFailure = false } = {}, deriveRecord) {
+    recoverOnReadFailure = false, bootstrapPolicyBinding } = {}, deriveRecord) {
     const suppliedRecord = deriveRecord ? null : normalizeExecutionProjection(value);
     if (!Number.isSafeInteger(expected_revision) || expected_revision < 0
       || typeof validateHistory !== "function") throw new Error("Invalid Pi persistence binding.");
+    if (bootstrapPolicyBinding !== undefined && (expected_revision !== 0 || !suppliedRecord?.intent.bootstrap
+      || typeof admissionGuard !== "function" || !validPiBootstrapPolicyBinding(bootstrapPolicyBinding))) {
+      throw new Error("Invalid Pi bootstrap policy binding.");
+    }
     for (let pass = 0; pass < DEV_JOURNAL_VERIFY_MAX_CATCHUP_PASSES; pass += 1) {
       // Preserve the writer's original read-time recovery semantics, but never
       // replay a callback or publication after a write error. A recovery is
@@ -1650,6 +1655,10 @@ export function createDevOperationJournalService({
           logical_operation_id: record.state.operation_id, intent_id: record.intent.intent_id,
           action_type: record.action_type, state_revision: record.revision, projection_hash: record.projection_hash,
           ...([2, 3].includes(record.schema_version) ? { execution_schema_version: record.schema_version } : {}),
+          ...(bootstrapPolicyBinding === undefined ? {} : {
+            bootstrap_policy_sha256: bootstrapPolicyBinding.policy_sha256,
+            bootstrap_principal_sha256: bootstrapPolicyBinding.principal_sha256,
+          }),
           state_before: previous?.state.status ?? null, state_after: record.state.status,
           step_id: record.state.current_step, input_hash: record.state.intent_hash,
           result_hash: sha256Text(canonicalJson(record.state)),

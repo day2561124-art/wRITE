@@ -4,17 +4,14 @@ const workstreamIdPattern = /^dev_workstream_[0-9]{8}-[0-9]{6}_[a-f0-9]{12}$/u;
 const operationIdPattern = /^dev_operation_[a-f0-9]{32}$/u;
 const bootstrapIdPattern = /^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/u;
 const purposes = new Set(["primary", "experiment", "candidate"]);
-const policyKeyPrefix = "pi-standing-bootstrap-";
-const policyKeyPattern = /^pi-standing-bootstrap-([a-f0-9]{64})-[a-f0-9]{32}$/u;
+const sha256Pattern = /^[a-f0-9]{64}$/u;
 
-export const isReservedPiBootstrapKey = key => key?.startsWith(policyKeyPrefix) === true;
-export const piBootstrapPolicyDigest = key => policyKeyPattern.exec(key ?? "")?.[1];
-
-// Use the existing durable key instead of adding fields to the Journal intent
-// schema. Only authenticated production admission may use this namespace.
-export function bindPiBootstrapPolicyKey(key, intentId, principal, policyDigest) {
-  const binding = hashExecutionInput({ key, intentId, principal, policyDigest }).slice(0, 32);
-  return policyKeyPrefix + policyDigest + "-" + binding;
+export function validPiBootstrapPolicyBinding(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    && Object.keys(value).length === 2 && Object.hasOwn(value, "principal_sha256")
+    && Object.hasOwn(value, "policy_sha256")
+    && typeof value.principal_sha256 === "string" && sha256Pattern.test(value.principal_sha256)
+    && typeof value.policy_sha256 === "string" && sha256Pattern.test(value.policy_sha256);
 }
 
 function fail(code) {

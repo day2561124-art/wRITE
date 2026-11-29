@@ -1836,8 +1836,7 @@ const devWorkspaceExecutionProperties = Object.freeze({
 
 import {CAPABILITY_DEFINITIONS, verifyPiWorkspaceShellScope, WINDOWS_APPROVED_SCRIPT_ID} from "./pi-execution-contract.mjs";
 import {beginPiWorkstreamBootstrap} from "./mcp-development-workstream-tools.mjs";
-import {piBootstrapPolicyDigest} from "./pi-workstream-bootstrap.mjs";
-import {isPiManagedMcpCall,assertPiManagedMcpCall} from "./pi-production-execution-controller.mjs";
+import {isPiManagedMcpCall,assertPiManagedMcpCall,getPiManagedBootstrapBinding} from "./pi-production-execution-controller.mjs";
 import {getMcpOperationReconciliationContext as getPiBootstrapReconciliation} from "./mcp-operation-reconciliation-context.mjs";
 import {createPiRuntimeCapabilityMetadata,piRuntimeCapabilityAvailability} from "./pi-runtime-capability-metadata.mjs";
 const toolDefinitions = [
@@ -2292,7 +2291,7 @@ const toolDefinitions = [
         const {mode,...bootstrapArgs}=args;
         if(mode!=="shared")throw new Error("PI_BOOTSTRAP_REQUIRES_SHARED_MODE");
         return jsonContent(await beginPiWorkstreamBootstrap({...bootstrapArgs,bootstrap_id:context.reconciliation_key,request_fingerprint_sha256:context.request_fingerprint_sha256},
-          {standingPolicyDigest:piBootstrapPolicyDigest(context.reconciliation_key)}));
+          {bootstrapBinding:getPiManagedBootstrapBinding()}));
       }
       return jsonContent(await dev_workspace_begin_workstream(args));
     },

@@ -15,7 +15,7 @@ GitHub provider conclusions are kept as provider results. Independent outcomes a
 
 ## Retired experiments
 
-The hosted Windows pilots, native prototype observer, Azure Batch probe and separate host-enrollment preparation are preserved in Git history. [PR #180](https://github.com/day2561124-art/wRITE/pull/180) recorded an isolated host-directory preparation fixture. [PR #181](https://github.com/day2561124-art/wRITE/pull/181) closed unmerged. The protected consumer compatibility checks do not require continuation of that deployment.
+The hosted Windows pilots, native prototype observer, Azure Batch probe, separate host-enrollment preparation and provider-side verifier and issuer are preserved in Git history. The runtime keeps its read-only path for existing validated receipts. [PR #180](https://github.com/day2561124-art/wRITE/pull/180) recorded an isolated host-directory preparation fixture. [PR #181](https://github.com/day2561124-art/wRITE/pull/181) closed unmerged. The protected consumer compatibility checks do not require continuation of that deployment.
 
 ## Verified implementation baseline
 

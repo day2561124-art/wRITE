@@ -7,7 +7,6 @@ import path from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {createDevWorkstreamRegistryService} from '../../server/src/mcp-development-workstream-tools.mjs';
 import {runPiManagedMcpCall} from '../../server/src/pi-production-execution-controller.mjs';
-import {bindPiBootstrapPolicyKey} from '../../server/src/pi-workstream-bootstrap.mjs';
 import {runWithMcpOperationReconciliationContext,fingerprintMcpMutationRequest} from '../../server/src/mcp-operation-reconciliation-context.mjs';
 const exec=promisify(execFile),project=path.resolve('.');
 async function fixture(t){
@@ -48,20 +47,27 @@ test('missing/conflicting/stale/terminal physical evidence stays ambiguous and m
 });
 
 test("a scoped policy digest survives real workspace creation and cannot be grafted onto another workstream", async t => {
- const f = await fixture(t), standingPolicyDigest = "a".repeat(64);
+ const f = await fixture(t);
+ const bootstrapBinding = { operation_id: "pi_operation_" + "a".repeat(32), policy_sha256: "a".repeat(64) };
+ const standingPolicyDigest = bootstrapBinding.policy_sha256;
  const args = { label: "R16 protected policy fixture" };
- const key = bindPiBootstrapPolicyKey("physical-policy-fixture", "physical-fixture", "fixture-principal", standingPolicyDigest);
- const start = request("dev_workspace_begin_workstream", args, key);
- const input = { ...args, bootstrap_id: key, request_fingerprint_sha256: start.request_fingerprint_sha256 };
- await assert.rejects(f.service.beginBootstrap(input), /INVALID_PI_BOOTSTRAP_POLICY_BINDING/);
+ const start = request("dev_workspace_begin_workstream", args, "physical-policy-fixture");
+ const input = { ...args, bootstrap_id: start.reconciliation_key, request_fingerprint_sha256: start.request_fingerprint_sha256 };
  await assert.rejects(f.service.begin({ label: "forged", metadata: { pi_bootstrap_policy_sha256: standingPolicyDigest } }),
    /RESERVED_PI_LIFECYCLE_IDENTITY/);
- const workstream = await f.service.beginBootstrap(input, { standingPolicyDigest });
+ const workstream = await f.service.beginBootstrap(input, { bootstrapBinding });
+ await assert.rejects(f.service.beginBootstrap(input), { code: "PI_BOOTSTRAP_KEY_CONFLICT" });
  const isolationArgs = { workstream_id: workstream.workstream_id, expected_workstream_revision: 1 };
  const isolation = { ...request("dev_workspace_create_isolated", isolationArgs, "physical-policy-isolation"),
    workspace_id: workstream.workspace_id, workstream_id: workstream.workstream_id };
- const isolated = await runPiManagedMcpCall(
-   () => runWithMcpOperationReconciliationContext(isolation, () => f.service.createIsolated(isolationArgs)), async () => true);
+ const isolate = binding => runPiManagedMcpCall(
+   () => runWithMcpOperationReconciliationContext(isolation, () => f.service.createIsolated(isolationArgs)),
+   async () => true, binding);
+ await assert.rejects(isolate(undefined), { code: "PERMISSION_DENIED" });
+ await assert.rejects(isolate({ ...bootstrapBinding, operation_id: "pi_operation_" + "b".repeat(32) }),
+   { code: "PERMISSION_DENIED" });
+ assert.equal((await f.service.get({ workstream_id: workstream.workstream_id })).mode, "shared");
+ const isolated = await isolate(bootstrapBinding);
  const cold = f.create();
  assert.equal((await cold.resolveExecutionContext({ workspace_id: isolated.workspace_id }, { mutation: true })).bootstrap_policy_sha256,
    standingPolicyDigest);
@@ -70,5 +76,5 @@ test("a scoped policy digest survives real workspace creation and cannot be graf
  const legacy = await cold.begin({ label: "legacy" });
  await assert.rejects(cold.update({ workstream_id: legacy.workstream_id, expected_revision: 1,
    metadata: { pi_bootstrap_policy_sha256: standingPolicyDigest } }), /RESERVED_PI_LIFECYCLE_IDENTITY/);
- assert.equal((await cold.beginBootstrap(input, { standingPolicyDigest })).workstream_id, workstream.workstream_id);
+ assert.equal((await cold.beginBootstrap(input, { bootstrapBinding })).workstream_id, workstream.workstream_id);
 });

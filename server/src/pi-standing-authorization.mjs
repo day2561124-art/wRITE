@@ -202,7 +202,11 @@ export function createPiStandingAuthorizationReader({ root, resolveWorkspace, cl
       // Only verified absence of any matching historical policy permits the
       // independent legacy binding route. Denial, expiry, revocation, corrupt
       // storage and insufficient capabilities never trigger that fallback.
-      if (allowAbsent && !scopePreviouslyApproved) return null;
+      if (allowAbsent && !scopePreviouslyApproved) {
+        observedWorkspace ??= await resolveWorkspace({ workspace_id: intent.context.workspace_id }, { mutation: true });
+        if (!matchingContext(observedWorkspace, intent.context) || observedWorkspace.bootstrap_policy_sha256 !== undefined) fail();
+        return null;
+      }
       if (matches.length !== 1) fail();
       const record = matches[0];
       const bound = { ...intent, standing_authorization: policyProof(record) };

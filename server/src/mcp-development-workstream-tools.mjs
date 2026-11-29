@@ -8,7 +8,6 @@ import { markWorkstreamStaleBeforeWrite } from "./mcp-workstream-prewrite-failur
 import { controlledProcessEnvironment } from "./process-control.mjs";
 import { findWindowsPathLockOwners } from "./mcp-windows-lock-owner-diagnostics.mjs";
 import { projectPaths, projectRoot, resolveProjectPath } from "./project-paths.mjs";
-import { piBootstrapPolicyDigest } from "./pi-workstream-bootstrap.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -725,13 +724,21 @@ export function createDevWorkstreamRegistryService({
     const expectedRevision = input.expected_workstream_revision;
     const recoveryMode = options?.recovery === true;
     const {getMcpOperationReconciliationContext}=await import("./mcp-operation-reconciliation-context.mjs");
-    const {isPiManagedMcpCall}=await import("./pi-production-execution-controller.mjs");
+    const {isPiManagedMcpCall,getPiManagedBootstrapBinding}=await import("./pi-production-execution-controller.mjs");
     const creation=isPiManagedMcpCall()?getMcpOperationReconciliationContext():null;
+    const bootstrapBinding=getPiManagedBootstrapBinding();
 
     return mutate(recoveryMode ? "dev_workspace_create_recovery_isolated" : "dev_workspace_create_isolated", async (registry) => {
       const record = findRecord(registry, workstreamId);
       if (!record) throw new Error(`Unknown workstream: ${workstreamId}.`);
       if (terminalStateSet.has(record.state)) throw new Error("Terminal workstreams cannot create isolated workspaces.");
+      const boundBootstrap = record.metadata?.pi_bootstrap_operation_id;
+      const boundPolicy = record.metadata?.pi_bootstrap_policy_sha256;
+      if ((boundBootstrap !== undefined || boundPolicy !== undefined || bootstrapBinding !== undefined)
+        && (!creation || !bootstrapBinding || bootstrapBinding.operation_id !== boundBootstrap
+          || bootstrapBinding.policy_sha256 !== boundPolicy)) {
+        throw Object.assign(new Error("PERMISSION_DENIED"), { code: "PERMISSION_DENIED" });
+      }
       if(creation && record.metadata?.pi_workspace_creation_key===creation.reconciliation_key) {
         if(record.metadata.pi_workspace_creation_fingerprint!==creation.request_fingerprint_sha256) throw new Error("PI_BOOTSTRAP_KEY_CONFLICT");
         const observed=await inspectRegisteredWorkspace(record.workspace);
@@ -818,7 +825,8 @@ export function createDevWorkstreamRegistryService({
         record.workspace.revision += 1;
         record.revision += 1;
         if(creation) record.metadata={...record.metadata,pi_workspace_creation_key:creation.reconciliation_key,
-          pi_workspace_creation_fingerprint:creation.request_fingerprint_sha256,pi_workspace_creation_revision:record.revision};
+          pi_workspace_creation_fingerprint:creation.request_fingerprint_sha256,pi_workspace_creation_revision:record.revision,
+           ...(bootstrapBinding === undefined ? {} : { pi_workspace_creation_bootstrap_operation_id: bootstrapBinding.operation_id })};
         record.updated_at = record.workspace.updated_at;
         record.last_activity_at = record.workspace.updated_at;
         return (nextRegistry) => ({
@@ -1062,8 +1070,11 @@ export function createDevWorkstreamRegistryService({
     if (!gitSha1Pattern.test(currentHead)) throw new Error("Workspace HEAD is invalid.");
     if (branchName !== record.workspace.branch_name) throw new Error("Workspace branch no longer matches the registry mapping.");
     const policyDigest = record.metadata?.pi_bootstrap_policy_sha256;
-    if (policyDigest !== undefined && policyDigest !== piBootstrapPolicyDigest(record.metadata.pi_bootstrap_id))
+    if (policyDigest !== undefined && (
+      !/^[a-f0-9]{64}$/u.test(policyDigest) || !/^pi_operation_[a-f0-9]{32}$/u.test(record.metadata.pi_bootstrap_operation_id ?? "")
+      || record.metadata.pi_workspace_creation_bootstrap_operation_id !== record.metadata.pi_bootstrap_operation_id)) {
       throw new Error("INVALID_PI_BOOTSTRAP_POLICY_BINDING");
+    }
     return {
       workspace_id: workspaceId,
       workstream_id: record.workstream_id,
@@ -1465,7 +1476,9 @@ export function createDevWorkstreamRegistryService({
     });
   }
 
-  async function beginBootstrap(input = {}, { standingPolicyDigest } = {}) {
+  async function beginBootstrap(input = {}, { bootstrapBinding } = {}) {
+    if (bootstrapBinding !== undefined && (!/^pi_operation_[a-f0-9]{32}$/u.test(bootstrapBinding?.operation_id ?? "")
+      || !/^[a-f0-9]{64}$/u.test(bootstrapBinding?.policy_sha256 ?? ""))) throw new Error("INVALID_PI_BOOTSTRAP_POLICY_BINDING");
     const allowed = new Set([
       "bootstrap_id", "request_fingerprint_sha256", "label", "purpose",
       "parent_workstream_id", "depends_on", "declared_scope",
@@ -1475,8 +1488,6 @@ export function createDevWorkstreamRegistryService({
     if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/u.test(bootstrapId)) {
       throw new Error("bootstrap_id must be a stable bounded reconciliation key.");
     }
-    if (standingPolicyDigest !== piBootstrapPolicyDigest(bootstrapId))
-      throw new Error("INVALID_PI_BOOTSTRAP_POLICY_BINDING");
     const requestFingerprint = String(input.request_fingerprint_sha256 ?? "").toLowerCase();
     if (!/^[a-f0-9]{64}$/u.test(requestFingerprint)) {
       throw new Error("request_fingerprint_sha256 must be a SHA-256 digest.");
@@ -1501,7 +1512,8 @@ export function createDevWorkstreamRegistryService({
       const existing = registry.workstreams.find((record) => record.metadata?.pi_bootstrap_id === bootstrapId);
       if (existing) {
         if (existing.metadata?.pi_bootstrap_fingerprint !== requestFingerprint
-          || existing.metadata?.pi_bootstrap_policy_sha256 !== standingPolicyDigest) {
+          || existing.metadata?.pi_bootstrap_policy_sha256 !== bootstrapBinding?.policy_sha256
+          || existing.metadata?.pi_bootstrap_operation_id !== bootstrapBinding?.operation_id) {
           const error = new Error("PI_BOOTSTRAP_KEY_CONFLICT");
           error.code = "PI_BOOTSTRAP_KEY_CONFLICT";
           throw error;
@@ -1546,7 +1558,9 @@ export function createDevWorkstreamRegistryService({
         metadata: {
           pi_bootstrap_id: bootstrapId,
           pi_bootstrap_fingerprint: requestFingerprint,
-          ...(standingPolicyDigest === undefined ? {} : { pi_bootstrap_policy_sha256: standingPolicyDigest }),
+          ...(bootstrapBinding === undefined ? {} : {
+            pi_bootstrap_policy_sha256: bootstrapBinding.policy_sha256, pi_bootstrap_operation_id: bootstrapBinding.operation_id,
+          }),
         },
       });
       assertAcyclic(registry);
@@ -1673,7 +1687,8 @@ export function createDevWorkstreamRegistryService({
       }
       if (Object.hasOwn(input, "metadata")) {
         const next=normalizeMetadata(input.metadata);
-        for(const key of ["pi_bootstrap_id","pi_bootstrap_fingerprint","pi_bootstrap_policy_sha256","pi_workspace_creation_key","pi_workspace_creation_fingerprint","pi_workspace_creation_revision"]) {
+        for(const key of ["pi_bootstrap_id","pi_bootstrap_fingerprint","pi_bootstrap_policy_sha256","pi_bootstrap_operation_id",
+           "pi_workspace_creation_key","pi_workspace_creation_fingerprint","pi_workspace_creation_revision","pi_workspace_creation_bootstrap_operation_id"]) {
           if(Object.hasOwn(record.metadata,key)) {
             if(Object.hasOwn(next,key)&&next[key]!==record.metadata[key]) throw new Error("IMMUTABLE_PI_LIFECYCLE_IDENTITY");
             next[key]=record.metadata[key];

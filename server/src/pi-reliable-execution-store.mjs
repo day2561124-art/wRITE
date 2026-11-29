@@ -38,7 +38,7 @@ export function createPiReliableExecutionStore({journal={
   readExecutionProjections:readDevExecutionProjections,appendExecutionProjection:appendDevExecutionProjection,
   recoverExecutionPublication:recoverDevExecutionPublication,transitionExecutionProjection:transitionDevExecutionProjection},
   clock=()=>new Date().toISOString(),isOwnerAlive=localOwnerAlive,admissionBinding,productionBinding,admissionGuard,
-  initialAdmissionHistory,isolationAuthority,recoverOnReadFailure=true}={}) {
+  initialAdmissionHistory,bootstrapPolicyBinding,isolationAuthority,recoverOnReadFailure=true}={}) {
   if(typeof journal.readExecutionProjections!=="function"||typeof journal.appendExecutionProjection!=="function"
     ||typeof clock!=="function"||typeof isOwnerAlive!=="function"||typeof recoverOnReadFailure!=="boolean")reliableFailure("INVALID_STATE_STORE_BINDING");
   let preparedAdmission = initialAdmissionHistory;
@@ -58,7 +58,7 @@ export function createPiReliableExecutionStore({journal={
   }
   async function publish(record,revision,verifiedEvents) {
     const event=await journal.appendExecutionProjection(record,{expected_revision:revision,validateHistory:validatePiExecutionHistory,
-      ...(revision===0?{admissionGuard}:{})});
+      ...(revision===0?{admissionGuard,bootstrapPolicyBinding}:{})});
     if(event.execution_projection?.projection_hash===record.projection_hash)
       return output(event,[...verifiedEvents,event]);
     const fresh=await history();

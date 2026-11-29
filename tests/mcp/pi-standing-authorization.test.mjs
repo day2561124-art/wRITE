@@ -10,7 +10,6 @@ import { createPiProductionExecutionController, assertPiManagedMcpCall } from ".
 import { createPiProductionRouteStore } from "../../server/src/pi-production-execution-route.mjs";
 import { createDevOperationJournalService } from "../../server/src/mcp-development-journal-tools.mjs";
 import { createExecutionIntent, hashExecutionInput, REQUIRED_DECISION_BOUNDARIES } from "../../server/src/pi-execution-contract.mjs";
-import { piBootstrapPolicyDigest } from "../../server/src/pi-workstream-bootstrap.mjs";
 
 const workspace = (w, s) => ({ project_id: "writer_workbench", workspace_id: "dev_workspace_" + w.repeat(24),
   workstream_id: "dev_workstream_20261125-010000_" + s.repeat(12), workspace_type: "isolated_worktree",
@@ -330,26 +329,45 @@ test("one operator project approval covers multiple fresh workspaces while exact
   assert.equal(f.calls.length, 0);
 });
 
-test("bootstrap binds only an authenticated admission and replays the original policy across restart and revocation", async t => {
+test("authenticated bootstrap policy provenance survives restart without changing caller keys", async t => {
   const f = await fixture(t);
+  const historical = bootstrapIntent("existing-legacy-bootstrap");
+  const legacy = await f.controller().admit(historical);
   const original = bootstrapIntent("authenticated-project");
   const approved = await f.approve(projectPlan());
   const admitted = await f.controller().submit(original, { authentication });
-  const key = admitted.intent.requested_actions[0].idempotency_key;
-  assert.equal(piBootstrapPolicyDigest(key), approved.policy_sha256);
+  assert.deepEqual(admitted.intent, original);
   const pending = await f.controller().discover();
-  assert.equal(pending[0].intent.requested_actions[0].idempotency_key, key);
-  await assert.rejects(f.controller().submit(admitted.intent, { authentication }), { code: "PERMISSION_DENIED" });
+  const proof = (await f.journal.readExecutionProjections()).find(event =>
+    event.execution_projection.state.operation_id === admitted.state.operation_id && event.execution_projection.revision === 1);
+  assert.equal(proof.result.bootstrap_policy_sha256, approved.policy_sha256);
+  assert.equal(proof.result.bootstrap_principal_sha256, hashExecutionInput(principal));
+  assert.equal(pending.find(item => item.state.operation_id === admitted.state.operation_id).state.intent_hash, admitted.state.intent_hash);
   await assert.rejects(f.controller().submit(original, { authentication: { ...authentication, principal: "other" } }),
     { code: "PERMISSION_DENIED" });
   await assert.rejects(f.controller().submit(original), { code: "PERMISSION_DENIED" });
+  const replayedLegacy = await f.controller().submit(historical, { authentication });
+  assert.equal(replayedLegacy.state.operation_id, legacy.state.operation_id);
+  assert.equal((await f.journal.readExecutionProjections()).find(event =>
+    event.execution_projection.state.operation_id === legacy.state.operation_id).result.bootstrap_policy_sha256, undefined);
   await f.publisher.revoke(approved.policy_id);
   assert.equal((await f.controller().submit(original, { authentication })).state.operation_id, admitted.state.operation_id);
-  const after = bootstrapIntent("after-project-revocation");
-  assert.equal((await f.controller().submit(after, { authentication })).intent.requested_actions[0].idempotency_key,
-    after.requested_actions[0].idempotency_key);
-  const forged = { ...after, intent_id: "forged-project-bootstrap",
-    requested_actions: [{ ...after.requested_actions[0], idempotency_key: key }, after.requested_actions[1]] };
-  await assert.rejects(f.controller().submit(forged, { authentication }), { code: "PERMISSION_DENIED" });
-  await assert.rejects(f.controller().admit(forged), { code: "PERMISSION_DENIED" });
+});
+
+test("a workspace with missing or rewritten bootstrap evidence never enters automatic legacy binding", async t => {
+  const f = await fixture(t);
+  const approved = await f.approve(projectPlan());
+  f.contexts.set(second.workspace_id, { ...second, bootstrap_policy_sha256: approved.policy_sha256 });
+  const file = path.join(f.grants, approved.policy_id + ".approved.json");
+  const changed = JSON.parse(await readFile(file, "utf8"));
+  changed.plan.capabilities = ["filesystem.write"];
+  changed.plan_sha256 = hashExecutionInput(changed.plan);
+  await writeFile(file, JSON.stringify(changed));
+  const auto = id => source(id, second, { request_kind: "autonomous_engineering" });
+  const forbiddenFallback = () => assert.fail("unresolved bootstrap proof must not use automatic legacy binding");
+  await assert.rejects(f.adapt(auto("rewritten-policy"), authentication, forbiddenFallback), { code: "PERMISSION_DENIED" });
+  await rm(file);
+  await assert.rejects(f.adapt(auto("missing-policy"), authentication, forbiddenFallback), { code: "PERMISSION_DENIED" });
+  const exact = await f.approve({ ...plan(), scopes: [scope(second)] });
+  assert.equal((await f.adapt(auto("operator-exact-policy"))).standing_authorization.policy_id, exact.policy_id);
 });
