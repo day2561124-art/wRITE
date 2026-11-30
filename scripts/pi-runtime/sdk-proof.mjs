@@ -3,6 +3,7 @@ import { appendFile, mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { loadPiSdk } from "./runner.mjs";
 
 // Local deterministic MCP peer. It never opens a network connection or reads production data.
 if (process.argv[2] === "--mcp-fixture") {
@@ -47,7 +48,7 @@ if (process.argv[2] === "--mcp-fixture") {
   const {
     createAgentSession, DefaultResourceLoader, createCodemodeExtension, createToolSearchExtension,
     createMcpExtension, SessionManager, SettingsManager, ModelRuntime,
-  } = await import("@earendil-works/pi-coding-agent");
+  } = await loadPiSdk();
   const { createAssistantMessageEventStream } = await import("@earendil-works/pi-ai");
   const root = await mkdtemp(path.join(os.tmpdir(), "pi-sdk-upgrade-"));
   const agentDir = path.join(root, "agent");

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
+import { copyFile, mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import { spawn } from "node:child_process";
@@ -220,6 +220,44 @@ async function releaseFixture(t) {
 }
 const releaseOptions = root => ({ root, nodeVersion: "24.18.0",
   runProbe: async () => ({ stdout: releaseStatus }) });
+
+test("Pi readiness loads the packaged SDK bundle afresh and exposes its failures", async t => {
+  const { root, node } = await releaseFixture(t);
+  const runner = path.join(root, "runner.mjs");
+  const dist = path.join(node, "dist");
+  const bundle = path.join(dist, "bundle", "index.js");
+  await copyFile(new URL("../../scripts/pi-runtime/runner.mjs", import.meta.url), runner);
+  await mkdir(path.dirname(bundle), { recursive: true });
+  await writeFile(path.join(node, "package.json"), JSON.stringify({
+    name: PI_PACKAGE_NAME, version: releasePin, type: "module", exports: { ".": { import: "./dist/index.js" } },
+  }));
+  await writeFile(path.join(dist, "index.js"), "throw new TypeError('unbundled SDK must not be evaluated');\n");
+  const exports = Object.keys(JSON.parse(releaseStatus).capabilities);
+  const sdk = names => names.map(name => `export function ${name}() {}`).join("\n");
+  await writeFile(bundle, sdk(exports));
+  const probe = () => probePiSidecar({
+    spawn: (executable, [, ...args], options) => spawn(executable, [runner, ...args], { ...options, cwd: root }),
+  });
+
+  const ready = await probe();
+  assert.equal(ready.ok, true, `${ready.reason}: ${ready.detail}`);
+  assert.deepEqual(ready.capabilities, JSON.parse(releaseStatus).capabilities);
+  assert.equal(ready.diagnostics.execution_identity.comparison, "matched");
+
+  await writeFile(bundle, sdk(exports.slice(0, -1)));
+  const incomplete = await probe();
+  assert.equal(incomplete.ok, false);
+  assert.equal(incomplete.capabilities.SessionManager, false);
+  assert.equal(incomplete.diagnostics.runner_phases.find(row => row.phase === "exports_check_completed").available_exports, 5);
+
+  await writeFile(bundle, 'import "./missing-chunk.js";\n');
+  const broken = await probe();
+  assert.equal(broken.reason, "pi_runtime_probe_failed");
+  assert.equal(broken.detail, "ERR_MODULE_NOT_FOUND");
+  assert.deepEqual(broken.diagnostics.runner_phases.map(row => row.phase),
+    ["runner_started", "sdk_import_started", "stdout_write_started"]);
+  assert.equal(broken.diagnostics.termination.cleanup, "observed");
+});
 
 test("Release preflight rejects incompatible Node and missing dependency", async t => {
   const { root, node } = await releaseFixture(t);
