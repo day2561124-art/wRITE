@@ -1,5 +1,6 @@
 import { writeSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
 
 const PACKAGE_NAME = "@earendil-works/pi-coding-agent";
 const REQUIRED_EXPORTS = Object.freeze([
@@ -50,9 +51,15 @@ async function readInstalledPackageVersion() {
   return typeof packageJson.version === "string" ? packageJson.version : null;
 }
 
+export function loadPiSdk() {
+  // Pi 1.5.0 ships a bundled build of its public SDK index in this package layout.
+  // Release preflight and the SDK integration proof exercise this same entry.
+  return import(new URL("./bundle/index.js", import.meta.resolve(PACKAGE_NAME)));
+}
+
 async function buildStatus() {
   trace("sdk_import_started");
-  const sdk = await import(PACKAGE_NAME);
+  const sdk = await loadPiSdk();
   trace("sdk_import_completed");
   trace("exports_check_started");
   const capabilities = Object.fromEntries(
@@ -74,9 +81,11 @@ async function buildStatus() {
   };
 }
 
-if (action !== "status") {
-  fail("unsupported_action", action, 2);
-} else {
+async function runStatus() {
+  if (action !== "status") {
+    fail("unsupported_action", action, 2);
+    return;
+  }
   if (traceNonce) {
     const identity = [process.ppid, process.geteuid?.() ?? "na", process.getegid?.() ?? "na"].join(".");
     trace("runner_started", " " + identity);
@@ -86,4 +95,8 @@ if (action !== "status") {
   } catch (error) {
     fail("pi_runtime_probe_failed", error?.code ?? error?.name ?? "unknown_error");
   }
+}
+
+if (import.meta.main ?? (process.argv[1] === fileURLToPath(import.meta.url))) {
+  await runStatus();
 }
