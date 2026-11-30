@@ -3,6 +3,9 @@ import test from "node:test";
 import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
+import { spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
 import { inspectPiRelease, verifyPinnedRuntime } from "../../scripts/pi-runtime/release-preflight.mjs";
 import {
   PI_PACKAGE_NAME,
@@ -127,6 +130,22 @@ test("Installed Pi matches the pinned runtime and executes SDK to MCP with durab
   const actual = await getPiRuntimeStatus();
   assert.equal(actual.ready, true);
   assert.equal(actual.probe.package_version, manifest.dependencies[PI_PACKAGE_NAME]);
+  assert.match(actual.probe.diagnostics.release.sidecar_lock_sha256, /^[a-f0-9]{64}$/u);
+  assert.match(actual.probe.diagnostics.release.runner_sha256, /^[a-f0-9]{64}$/u);
+  assert.match(actual.probe.diagnostics.release.probe_artifact_sha256, /^[a-f0-9]{64}$/u);
+  assert.equal(actual.probe.diagnostics.release.identity_kind, "on_disk_probe_artifacts");
+  assert.equal(actual.probe.diagnostics.execution_identity.comparison, "matched");
+  assert.deepEqual(actual.probe.diagnostics.runner_phases.map(row => row.phase), [
+    "runner_started", "sdk_import_started", "sdk_import_completed", "exports_check_started",
+    "exports_check_completed", "package_version_read_started", "package_version_read_completed", "stdout_write_started",
+  ]);
+  const runnerTimes = actual.probe.diagnostics.runner_phases.map(row => row.runner_elapsed_ms);
+  assert(runnerTimes.every(Number.isFinite));
+  assert.deepEqual(runnerTimes, [...runnerTimes].sort((a, b) => a - b));
+  assert.equal(actual.probe.diagnostics.termination.cleanup, "observed");
+  assert.equal(actual.probe.diagnostics.release.pinned_package_version, manifest.dependencies[PI_PACKAGE_NAME]);
+  assert.equal(actual.probe.diagnostics.runner_phases.find(row => row.phase === "exports_check_completed").available_exports, 6);
+  assert.equal(actual.probe.diagnostics.runner_phases.find(row => row.phase === "package_version_read_completed").package_version, actual.probe.package_version);
   const { execFile } = await import("node:child_process");
   const { promisify } = await import("node:util");
   const { fileURLToPath } = await import("node:url");
@@ -238,4 +257,119 @@ test("Release preflight rejects Pi SDK with missing factory exports", async t =>
   const output = await inspectPiRelease({ ...releaseOptions(root),
     runProbe: async () => ({ stdout: JSON.stringify(payload) }) });
   assert.equal(output.reason, "PI_RELEASE_RUNNER_UNREADY");
+});
+
+function spawnStatusFixture(source) {
+  return (_executable, args, options) => {
+    assert.equal(args[1], "status");
+    assert.equal(args[2], "--readiness-trace");
+    assert.match(args[3], /^[a-f0-9]{32}$/u);
+    return spawn(process.execPath, ["-e", source, args[3]], options);
+  };
+}
+
+const fixtureTrace = "const trace = (stage, extra = '') => process.stderr.write('NEXA_PI_READINESS_V1 ' + process.argv[1] + ' ' + stage + ' ' + performance.now().toFixed(3) + extra + '\\n');";
+
+test("Streamed readiness records SDK import timeout and partial evidence before exit", async () => {
+  const result = await probePiSidecar({
+    nodeExecutable: path.join(os.tmpdir(), "nexa-probe-fixed-fixture-executable"),
+    timeoutMs: 1500,
+    spawn: spawnStatusFixture(fixtureTrace + [
+      "trace('runner_started', ' unavailable');",
+      "process.stderr.write('private-user-name and environment-secret\\n');",
+      "process.stdout.write('unstructured startup output\\n');",
+      "trace('sdk_import_started');",
+      "setInterval(() => {}, 15000);",
+    ].join(" ")),
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.reason, "sidecar_probe_failed");
+  assert.equal(result.timed_out, true);
+  assert.equal(result.diagnostics.timed_out_phase, "sdk_import");
+  assert.equal(result.diagnostics.timed_out_phase_basis, "last_observed_event");
+  assert.equal(typeof result.diagnostics.process.first_stdout_ms, "number");
+  assert.equal(result.diagnostics.termination.scope, "runner_and_parent_pipes");
+  assert.deepEqual(result.diagnostics.runner_phases.map(row => row.phase), ["runner_started", "sdk_import_started"]);
+  assert.equal(result.diagnostics.execution_identity.comparison, "unavailable");
+  assert.equal(result.diagnostics.termination.requested, true);
+  assert.equal(result.diagnostics.termination.cleanup, "observed");
+  assert.equal(typeof result.diagnostics.process.exit_ms, "number");
+  assert.equal(typeof result.diagnostics.process.stdout_close_ms, "number");
+  assert.equal(typeof result.diagnostics.process.stderr_close_ms, "number");
+  assert.doesNotMatch(JSON.stringify(result), /private-user-name|environment-secret|fixture-executable|unstructured startup output/u);
+});
+
+test("Streamed readiness distinguishes stdout followed by a hung process from SDK import", async () => {
+  const result = await probePiSidecar({
+    timeoutMs: 1500,
+    spawn: spawnStatusFixture("console.log('{\"ok\":true}'); setInterval(() => {}, 15000);"),
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.timed_out, true);
+  assert.equal(result.diagnostics.timed_out_phase, "process_exit");
+  assert.equal(typeof result.diagnostics.process.first_stdout_ms, "number");
+  assert.equal(result.diagnostics.termination.cleanup, "observed");
+});
+
+test("Streamed readiness distinguishes buffer exhaustion and failed spawn from timeout", async () => {
+  const overflow = await probePiSidecar({
+    timeoutMs: 3000,
+    spawn: spawnStatusFixture("process.stdout.write('x'.repeat(70_000)); setInterval(() => {}, 15000);"),
+  });
+  assert.equal(overflow.ok, false);
+  assert.equal(overflow.timed_out, false);
+  assert.equal(overflow.diagnostics.termination.reason, "stdout_limit");
+  assert.equal(overflow.diagnostics.termination.cleanup, "observed");
+  assert.doesNotMatch(JSON.stringify(overflow), /x{30}/u);
+
+  const missing = await probePiSidecar({ nodeExecutable: path.join(os.tmpdir(), "nexa-probe-no-node-8439e31e.exe") });
+  assert.equal(missing.reason, "node_executable_unavailable");
+  assert.equal(missing.timed_out, false);
+  assert.equal(missing.diagnostics.execution_identity.comparison, "not_started");
+  assert.equal(missing.diagnostics.termination.cleanup, "not_spawned");
+});
+
+test("Streamed readiness filters untrusted frames and preserves structured runner failure", async () => {
+  const program = fixtureTrace + [
+    "trace('runner_started', ' unavailable');",
+    "trace('unknown_sensitive_stage');",
+    "trace('sdk_import_started');",
+    "trace('runner_started', ' unavailable');",
+    "process.stderr.write('NEXA_PI_READINESS_V1 wrong-nonce sdk_import_completed\\n');",
+    "console.log('{\"ok\":false,\"reason\":\"pi_runtime_probe_failed\",\"detail\":\"ERR_MODULE_NOT_FOUND\"}');",
+    "process.exitCode = 1;",
+  ].join(" ");
+  const result = await probePiSidecar({ spawn: spawnStatusFixture(program) });
+  assert.equal(result.reason, "pi_runtime_probe_failed");
+  assert.equal(result.detail, "ERR_MODULE_NOT_FOUND");
+  assert.equal(result.exit_code, 1);
+  assert.equal(result.timed_out, false);
+  assert.deepEqual(result.diagnostics.runner_phases.map(row => row.phase), ["runner_started", "sdk_import_started"]);
+  assert.doesNotMatch(JSON.stringify(result), /unknown_sensitive_stage|wrong-nonce/u);
+});
+
+test("Streamed readiness bounds inherited pipes after the runner has exited", async () => {
+  const spawnProbe = () => {
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const child = Object.assign(new EventEmitter(), {
+      pid: 41024, stdout, stderr, exitCode: null, signalCode: null,
+      kill: () => assert.fail("must not signal an already exited process"),
+      unref: () => {},
+    });
+    stderr.once("close", () => child.emit("close", 0, null));
+    queueMicrotask(() => {
+      child.emit("spawn");
+      stdout.end('{"ok":true}\n');
+      child.exitCode = 0;
+      child.emit("exit", 0, null);
+    });
+    return child;
+  };
+  const result = await probePiSidecar({ timeoutMs: 100, spawn: spawnProbe });
+  assert.equal(result.ok, false);
+  assert.equal(result.timed_out, true);
+  assert.equal(result.diagnostics.timed_out_phase, "pipe_close");
+  assert.equal(result.diagnostics.termination.requested, false);
+  assert.equal(result.diagnostics.termination.cleanup, "parent_pipes_detached");
 });

@@ -1,9 +1,6 @@
-import { execFile } from "node:child_process";
 import path from "node:path";
-import { promisify } from "node:util";
 import { projectRoot, releaseRoot } from "./project-paths.mjs";
-
-const execFileAsync = promisify(execFile);
+import { boundedReadinessVersion, observePiSidecar, PI_READINESS_OUTPUT_LIMIT, readPiReadinessRelease } from "./pi-sidecar-readiness-probe.mjs";
 
 export const PI_PACKAGE_NAME = "@earendil-works/pi-coding-agent";
 export const PI_REQUIRED_NODE_VERSION = "22.19.0";
@@ -11,7 +8,7 @@ export const PI_RUNTIME_RUNNER_RELATIVE_PATH = "scripts/pi-runtime/runner.mjs";
 
 const runnerPath = path.join(releaseRoot, ...PI_RUNTIME_RUNNER_RELATIVE_PATH.split("/"));
 const DEFAULT_TIMEOUT_MS = 60_000;
-const MAX_OUTPUT_BYTES = 64 * 1024;
+const MAX_OUTPUT_BYTES = PI_READINESS_OUTPUT_LIMIT;
 
 function parseNodeVersion(value) {
   const match = String(value ?? "").trim().match(/^v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$/u);
@@ -65,45 +62,51 @@ function boundedProbeFailure(error) {
   };
 }
 
+const readinessExports = [
+  "createAgentSession", "DefaultResourceLoader", "createCodemodeExtension",
+  "createToolSearchExtension", "createMcpExtension", "SessionManager",
+];
+
 export async function probePiSidecar(options = {}) {
   const nodeExecutable = options.nodeExecutable ?? process.execPath;
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const execute = options.execute ?? execFileAsync;
+  let diagnostics;
+  const withDiagnostics = result => diagnostics ? { ...result, diagnostics } : result;
   try {
-    const { stdout } = await execute(
-      nodeExecutable,
-      [runnerPath, "status"],
-      {
-        cwd: projectRoot,
-        timeout: timeoutMs,
-        windowsHide: true,
-        maxBuffer: MAX_OUTPUT_BYTES,
-        encoding: "utf8",
-      },
-    );
-    const payload = JSON.parse(String(stdout).trim());
-    return {
+    let stdout;
+    if (options.execute) {
+      // Legacy host-only injection used by the bounded parser tests.
+      ({ stdout } = await options.execute(nodeExecutable, [runnerPath, "status"], {
+        cwd: projectRoot, timeout: timeoutMs, windowsHide: true, maxBuffer: MAX_OUTPUT_BYTES, encoding: "utf8",
+      }));
+    } else {
+      const [result, release] = await Promise.all([
+        observePiSidecar({ nodeExecutable, runnerPath, cwd: projectRoot, timeoutMs, spawnProcess: options.spawn }),
+        readPiReadinessRelease(),
+      ]);
+      diagnostics = { ...result.diagnostics, release };
+      stdout = result.stdout;
+      if (result.failed) {
+        return withDiagnostics(boundedProbeFailure({ code: result.code, killed: result.timedOut, stdout }));
+      }
+    }
+    if (typeof stdout !== "string" || Buffer.byteLength(stdout, "utf8") > MAX_OUTPUT_BYTES) {
+      return withDiagnostics(boundedProbeFailure({}));
+    }
+    const payload = JSON.parse(stdout.trim());
+    const capabilities = Object.fromEntries(readinessExports
+      .filter(name => typeof payload?.capabilities?.[name] === "boolean")
+      .map(name => [name, payload.capabilities[name]]));
+    return withDiagnostics({
       ok: payload?.ok === true,
-      package_name: payload?.package_name === PI_PACKAGE_NAME
-        ? payload.package_name
-        : PI_PACKAGE_NAME,
-      package_version: typeof payload?.package_version === "string"
-        ? payload.package_version
-        : null,
-      node_version: typeof payload?.node_version === "string"
-        ? payload.node_version
-        : null,
-      capabilities: payload?.capabilities && typeof payload.capabilities === "object"
-        ? payload.capabilities
-        : {},
-      ...(payload?.ok === true ? {} : {
-        reason: typeof payload?.reason === "string"
-          ? payload.reason
-          : "sidecar_not_ready",
-      }),
-    };
+      package_name: PI_PACKAGE_NAME,
+      package_version: boundedReadinessVersion(payload?.package_version),
+      node_version: boundedReadinessVersion(payload?.node_version),
+      capabilities,
+      ...(payload?.ok === true ? {} : { reason: "sidecar_not_ready" }),
+    });
   } catch (error) {
-    return boundedProbeFailure(error);
+    return withDiagnostics(boundedProbeFailure(error));
   }
 }
 
