@@ -84,4 +84,3 @@ for(const tool of discovery.tools){
  assert.equal(trpgPublicToolDefinition(tool).annotations.readOnlyHint,true);
  assert.deepEqual(JSON.parse((await discovery.callTool(tool.name,{})).content[0].text),{});
 }
-
