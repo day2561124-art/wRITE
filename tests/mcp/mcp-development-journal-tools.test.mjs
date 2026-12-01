@@ -43,6 +43,7 @@ import {
 } from "../../server/src/mcp-development-write-tools.mjs";
 import { dev_git_diff_check } from "../../server/src/mcp-development-readonly-tools.mjs";
 import { createDevTestRunner } from "../../server/src/mcp-development-test-tools.mjs";
+import {createTraceBuffer,requestTraceChannel,runRequestTrace,traceId} from "../../server/src/mcp-request-tracing.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const execFileAsync = promisify(execFile);
@@ -339,6 +340,92 @@ await expectCorrupt("orphan-tail", async (storageRoot) => {
 await expectCorrupt("unexpected-event-entry", async (storageRoot) => {
   await writeFile(path.join(storageRoot, "events", "unexpected.txt"), "unexpected\n", "utf8");
 });
+
+// Issue #122: opt-in observations report cold/warm verification cost without
+// weakening prefix validation, exposing event content or controlling outcomes.
+{
+  const { fixture } = await completedFixture("verification-timing");
+  try {
+    const timings = [];
+    const service = createDevOperationJournalService({
+      storageRoot: fixture.storageRoot,
+      verificationTimingObserver: record => {
+        timings.push(record);
+        throw new Error("diagnostic observer failed");
+      },
+    });
+    const cold = await service.verify();
+    assert.equal(cold.events.length, 2);
+    assert.equal(timings.length, 1);
+    assert.equal(timings[0].warm, false);
+    assert.equal(timings[0].completed, true);
+    assert.equal(timings[0].suffix_files_loaded, 2);
+    assert.equal(timings[0].prefix_files_checked, 0);
+    assert.equal(timings[0].capture_count, 2);
+    assert.equal(timings[0].enumerated_files, 4);
+    assert(Object.isFrozen(timings[0]));
+    const [warm, coalesced] = await Promise.all([service.verify(), service.verify()]);
+    assert.equal(timings.length, 2, "concurrent reads share one verification");
+    assert.equal(timings[1].warm, true);
+    assert.equal(timings[1].prefix_files_checked, 2);
+    assert.equal(timings[1].suffix_files_loaded, 0);
+    assert.deepEqual(warm, cold);
+    assert.deepEqual(coalesced, cold);
+    for (const record of timings) {
+      for (const name of ["total_ms", "lock_wait_ms", "enumeration_ms",
+        "prefix_metadata_ms", "suffix_load_ms", "classification_ms"]) {
+        assert(Number.isFinite(record[name]) && record[name] >= 0);
+      }
+      assert(Object.values(record).every(value =>
+        typeof value === "number" || typeof value === "boolean"));
+    }
+    const first = await readEvent(fixture.storageRoot, 0);
+    await writeFile(path.join(fixture.storageRoot, "events", first.file),
+      JSON.stringify({ ...first.event, unexpected_tampering: true }) + "\n");
+    await assert.rejects(service.verify(), /immutable prefix/u);
+    assert.equal(timings.at(-1).completed, false);
+  } finally { await clean(fixture); }
+}
+
+// Exercise the real Journal service rather than only the timing vocabulary.
+{
+  const {fixture} = await completedFixture("physical-trace-span");
+  const buffer=createTraceBuffer(),observe=row=>buffer.accept(row),id=traceId();
+  const service=createDevOperationJournalService({storageRoot:fixture.storageRoot});
+  requestTraceChannel.subscribe(observe);
+  try{
+    await runRequestTrace(id,async()=>{
+      const [a,b]=await Promise.all([service.verify(),service.verify()]);
+      assert.deepEqual(a,b);
+      assert.equal(a.events.length,2);
+      await service.verify();
+      const first=await readEvent(fixture.storageRoot,0);
+      await writeFile(path.join(fixture.storageRoot,"events",first.file),"invalid JSON\n");
+      await assert.rejects(service.verify(),/immutable prefix/u);
+    });
+    const rows=buffer.snapshot().records.filter(row=>row.stage==="journal.full_verify");
+    assert.equal(rows.length,3,"coalesced callers count one physical scan, later reads reverify");
+    assert.deepEqual(rows.map(row=>row.ok),[true,true,false]);
+    assert(rows.every(row=>row.correlation_id===id&&row.duration_ms>=0));
+    assert(rows.every(row=>Object.keys(row).sort().join(",")==="correlation_id,duration_ms,ok,stage"));
+  }finally{requestTraceChannel.unsubscribe(observe);await clean(fixture);}
+}
+
+// Exercise the standalone synthetic generator in ordinary regression runs.
+{
+  const benchmark = fileURLToPath(new URL("../../scripts/benchmark-nexa-journal-verification.mjs", import.meta.url));
+  const { stdout } = await execFileAsync(process.execPath, [benchmark, "32", "--pi"], {
+    timeout: 60000, windowsHide: true, maxBuffer: 1024 * 1024,
+  });
+  const result = JSON.parse(stdout);
+  assert.equal(result.event_count, 32);
+  assert.deepEqual(result.measurements.map(row => row.label), ["cold", "warm", "coalesced"]);
+  assert.equal(result.measurements[0].verification[0].suffix_files_loaded, 32);
+  assert.equal(result.measurements[1].verification[0].prefix_files_checked, 32);
+  assert.equal(result.pi_fixture.state, "COMPLETED");
+  assert.equal(result.pi_fixture.dispatches, 1);
+  assert(result.pi_fixture.added_events > 0);
+}
 
 // R6: cold validation spans multiple worker batches; warm validation rechecks file
 // versions without reading bodies. Appends from this process and a child remain visible.
@@ -1980,6 +2067,57 @@ assert.equal(
     assert.equal(read.reconciliation_state, "recovery_required");
     assert.equal(read.safe_to_reinitiate, false);
     assert.equal(read.automatic_replay_allowed, false);
+  } finally { await clean(fixture); }
+}
+
+
+{
+  // A mutation has exactly one fresh physical verification in the uncontended
+  // case, including the detached snapshot used for its first head CAS attempt.
+  const fixture = await tempFixture("append-single-verification");
+  try {
+    const observations = [];
+    const service = createDevOperationJournalService({storageRoot: fixture.storageRoot,
+      verificationTimingObserver: record => observations.push(record)});
+    const a = await service.begin({operation_type:"fixture",tool_name:"dev_fixture"});
+    assert.equal(observations.length, 1);
+    assert.equal(observations[0].completed, true);
+    observations.length = 0;
+    await service.complete(a.operation_id);
+    assert.equal(observations.length, 1);
+    assert.equal(observations[0].suffix_files_loaded, 1);
+    observations.length = 0;
+    const b = await service.begin({operation_type:"fixture",tool_name:"dev_fixture"});
+    assert.equal(observations.length, 1);
+    assert.equal(observations[0].prefix_files_checked, 1);
+    assert.equal(observations[0].suffix_files_loaded, 1);
+    await service.fail(b.operation_id, {result:{outcome:"failed_no_effect"}});
+    const before = await service.verify();
+    assert.equal(before.events.length, 4);
+    assert.equal(before.dangling_operations.length, 0);
+    const first = await readEvent(fixture.storageRoot, 0);
+    await writeFile(path.join(fixture.storageRoot,"events",first.file), "tampered\n");
+    await assert.rejects(service.begin({operation_type:"fixture",tool_name:"dev_fixture"}));
+    assert.equal((await service.status()).chain_verified, false);
+    assert.equal((await eventFiles(fixture.storageRoot)).length, 4);
+  } finally { await clean(fixture); }
+}
+{
+  // Both callers can read one head, but only one can publish that CAS. The
+  // losing caller must reverify the changed head and may not duplicate a terminal.
+  const fixture = await tempFixture("append-terminal-cas");
+  try {
+    const a = createDevOperationJournalService({storageRoot: fixture.storageRoot});
+    const b = createDevOperationJournalService({storageRoot: fixture.storageRoot});
+    const started = await a.begin({operation_type:"fixture",tool_name:"dev_fixture"});
+    const outcomes = await Promise.allSettled([a.complete(started.operation_id),b.complete(started.operation_id)]);
+    assert.equal(outcomes.filter(x=>x.status==="fulfilled").length,1);
+    assert.equal(outcomes.filter(x=>x.status==="rejected").length,1);
+    const reopened = createDevOperationJournalService({storageRoot:fixture.storageRoot});
+    const verified = await reopened.verify();
+    assert.equal(verified.events.length,2);
+    assert.equal(verified.dangling_operations.length,0);
+    assert.equal((await reopened.status()).health,"healthy");
   } finally { await clean(fixture); }
 }
 

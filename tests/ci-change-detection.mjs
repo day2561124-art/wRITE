@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 
 const SHA1_PATTERN = /^[a-f0-9]{40}$/iu;
 
@@ -43,7 +44,7 @@ function runGit(projectRoot, args) {
     const executable = process.platform === "win32" ? "git.exe" : "git";
     const child = spawn(executable, args, {
       cwd: path.resolve(projectRoot),
-      env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
+      env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", GIT_NO_REPLACE_OBJECTS: "1" },
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
       shell: false,
@@ -63,6 +64,33 @@ function runGit(projectRoot, args) {
       resolve(stdout);
     });
   });
+}
+
+export async function verifyCiCheckout({ projectRoot, expectedCommit, baseSha, headSha } = {}) {
+  const expected = requireGitSha(expectedCommit, "expected checkout");
+  const output = await runGit(projectRoot, [
+    "show", "--no-patch", "--no-notes", "--format=%H%n%T%n%P", "HEAD", "--",
+  ]);
+  const [actual, tree, parentLine = ""] = output.trimEnd().split(/\r?\n/u);
+  const commit = requireGitSha(actual, "checked-out");
+  if (commit !== expected) throw new Error("CI checkout does not match the expected commit.");
+  const parents = parentLine ? parentLine.split(" ").map(parent => requireGitSha(parent, "parent")) : [];
+  if (baseSha !== undefined || headSha !== undefined) {
+    const base = requireGitSha(baseSha, "PR base");
+    const head = requireGitSha(headSha, "PR head");
+    if (parents.length !== 2 || parents[0] !== base || parents[1] !== head) {
+      throw new Error("CI merge candidate does not have the expected PR base and head parents.");
+    }
+  }
+  try {
+    await runGit(projectRoot, [
+      "-c", "core.fsmonitor=false", "diff", "--quiet", "--no-ext-diff", "--no-textconv",
+      "--ignore-submodules=none", "HEAD", "--",
+    ]);
+  } catch (error) {
+    throw new Error("Could not verify a clean CI checkout.", { cause: error });
+  }
+  return Object.freeze({ commit_sha: commit, tree_sha: requireGitSha(tree, "tree"), parents: Object.freeze(parents) });
 }
 
 export async function collectCiRangeChangeEvidence({
@@ -108,4 +136,14 @@ export async function collectCiRangeChangeEvidence({
     changed_paths: Object.freeze(changedPaths),
     run_all_diff_text: runAllDiffText,
   });
+}
+
+if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
+  const eventCommit = requireGitSha(process.env.GITHUB_SHA, "GitHub event");
+  const requestedCommit = process.env.CI_EXPECTED_COMMIT;
+  if (requestedCommit && requireGitSha(requestedCommit, "requested") !== eventCommit) {
+    throw new Error("Requested CI commit does not match the GitHub event commit.");
+  }
+  const identity = await verifyCiCheckout({ projectRoot: process.cwd(), expectedCommit: eventCommit });
+  console.log(JSON.stringify(identity));
 }

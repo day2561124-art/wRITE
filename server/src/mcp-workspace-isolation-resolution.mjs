@@ -22,7 +22,10 @@ export const isolationJson=v=>JSON.stringify(v,(_,x)=>x&&typeof x==='object'&&!A
 export const isolationHash=v=>createHash('sha256').update(typeof v==='string'||Buffer.isBuffer(v)?v:isolationJson(v)).digest('hex');
 const fail=code=>{throw Object.assign(new Error(code),{code});};
 const exact=(v,keys)=>v&&typeof v==='object'&&!Array.isArray(v)&&Object.keys(v).sort().join(',')===[...keys].sort().join(',');
-const registryDecoderSourceHash='e492e273eb53c5f5d9535521eea1bda209d2d58eb8de43b8be2ffd0e7509f5a1';
+const registryDecoderSourceHashes=new Set([
+ 'e492e273eb53c5f5d9535521eea1bda209d2d58eb8de43b8be2ffd0e7509f5a1',
+ '6940254a093ce8798e42dfd71e6e2da1bae2f52195ba34c4395daa22665808a8',
+]);
 const sourceContracts={
  'server/src/mcp-development-workstream-tools.mjs':'1a1a5a0e6bf9ec9a1bbfd505c3b4189a79153a87b964965fba5e33ba0c189bc3',
  'server/src/file-transactions.mjs':'8245ed446c6a5731c4a48ee4edd6ae1014b1a244456e18dd3b92a1386a773845',
@@ -157,7 +160,7 @@ export async function inspectIsolationEvidence(root,events,input,{readOnlyLockEv
  if(matches.length!==1)fail('ISOLATION_WORKSTREAM_MISMATCH');
  const contracts={};for(const [file,expected]of Object.entries(sourceContracts)){
   contracts[file]=isolationHash((await safeRead(path.join(base,file))).toString('utf8').replaceAll('\r\n','\n'));
-  if(contracts[file]!==expected&&!(file==='server/src/mcp-development-workstream-tools.mjs'&&contracts[file]===registryDecoderSourceHash))fail('ISOLATION_UNREVIEWED_SOURCE');
+  if(contracts[file]!==expected&&!(file==='server/src/mcp-development-workstream-tools.mjs'&&registryDecoderSourceHashes.has(contracts[file])))fail('ISOLATION_UNREVIEWED_SOURCE');
  }
  const mapping=(await git(['worktree','list','--porcelain','-z'])).split('\0\0').filter(Boolean).map(group=>{
   const out={};for(const line of group.split('\0').filter(Boolean)){const i=line.indexOf(' ');out[i<0?line:line.slice(0,i)]=i<0?'':line.slice(i+1);}return out;
@@ -282,7 +285,7 @@ export function validateIsolationResolution(events,input){
     &&e.execution_projection.revision===c.revision&&isolationJson(e.execution_projection.runtime.owner)===isolationJson(c.owner)
     &&e.execution_projection.intent.requested_actions.some(a=>a.idempotency_key===started.reconciliation_key)))
   ||!exact(o.source_contracts,Object.keys(sourceContracts))||Object.entries(sourceContracts).some(([file,hash])=>o.source_contracts[file]!==hash
-    &&!(file==='server/src/mcp-development-workstream-tools.mjs'&&o.source_contracts[file]===registryDecoderSourceHash))
+    &&!(file==='server/src/mcp-development-workstream-tools.mjs'&&registryDecoderSourceHashes.has(o.source_contracts[file])))
   ||['registry_sha256','git_common_dir_sha256','worktrees_sha256','branches_sha256','git_admin_sha256','git_managed_metadata_sha256','physical_directories_sha256','transactions_sha256','pending_audits_sha256','matching_audits_sha256'].some(k=>!hex.test(o[k]??''))
   ||!exact(a,['approval_sha256','audit_reference','decision_id','operation_id','scope','terminal_hash','observation_sha256'])
   ||!hex.test(a.approval_sha256??'')||typeof a.audit_reference!=='string'||!a.audit_reference.trim()||a.audit_reference.length>256

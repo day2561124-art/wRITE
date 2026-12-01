@@ -16,6 +16,8 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
+import {traceSpan} from "./mcp-request-tracing.mjs";
+import {validPiBootstrapPolicyBinding} from "./pi-workstream-bootstrap.mjs";
 import { promisify } from "node:util";
 import { controlledProcessEnvironment, redactProcessOutput } from "./process-control.mjs";
 import {ISOLATION_RESOLUTION,ISOLATION_RESOLUTION_TOOL,inspectIsolationEvidence,validateIsolationResolution,isolationTarget,assertIsolationOwnerDead,isolationJson} from './mcp-workspace-isolation-resolution.mjs';
@@ -30,6 +32,7 @@ import { TRPG_LAUNCH_RESOLUTION, TRPG_LAUNCH_RESOLUTION_TOOL, TRPG_LAUNCH_OUTCOM
 import { restartResolutionKind, restartResolutionTool, restartParentId, restartChildId, validateRestartProof, validateRestartResolution } from "./mcp-trpg-gateway-restart-resolution.mjs";
 import { TRPG_RESUME_KIND, TRPG_RESUME_TOOL, TRPG_RESUME_RESULT, trpgResumeProofs, validateTrpgResumeResolution, verifyTrpgResumeEvidence } from "./mcp-trpg-supervisor-resume-resolution.mjs";
 import { isPowerShellPreDispatchFailure } from "./mcp-powershell-predispatch-failure.mjs";
+import { SCOPED_TEST_REJECTION_KIND, SCOPED_TEST_REJECTION_TOOL, validateScopedTestRejectionResolution, inspectReviewedScopedTestSource } from "./mcp-scoped-test-rejection-recovery.mjs";
 import { isJournalIsolationFailure, journalIncident, journalIsolationError, journalIsolationOverlaps,
   journalOperationScope } from "./mcp-development-journal-isolation.mjs";
 import { projectPaths, projectRoot } from "./project-paths.mjs";
@@ -72,6 +75,17 @@ const reviewedIntegrationPreflightSources = new Set([
   "115451a8cfb65c097ff3db87c5618997e13bf3bb11463c447884c97e7e2233be",
   // Scoped terminal publication alone changed in this reviewed revision.
   "aa8ac6a2facf3083bd75463d591c5c51f508d525a9c3548ffb49408d7f4200b4",
+  // Reviewed #139: read-only candidate context and exact Git risk-plan query;
+  // preflight's before-write guard and recovery checks are unchanged.
+  "eaee85a399d88db017e159f4a371ba8def9e0188a3dc7d809116af9fbec47efe",
+  // Independent adoption changes validation/apply only; preflight guard unchanged.
+  "ad06ee4efb8fa62e3c4ac7131c0cc4ca7ad75e1d8f7e90df6448bda73fdc8212",
+  // Independent interruption recovery only; original preflight guard unchanged.
+  "0c00c1fa46317c9b616a1764c159bc269413688dd7a55092664adbd41d53a06e",
+  // Reviewed #147: worktree recovery registration matching only; preflight guard unchanged.
+  "eb80eaee0f8597e74910a9f252fc3c569fadb7c4eece1efcac3d1c5394dc4ef9",
+  // Reviewed #178: default service consumer binding only; preflight guard unchanged.
+  "00cf31053a8526c1dd175cfbe5da027e648689cdb22506973980e53710719d49",
 ]);
 export const DEV_JOURNAL_SCHEMA_VERSION = 1;
 export const DEV_JOURNAL_HEALTH = Object.freeze(["healthy", "recovering", "degraded", "corrupt"]);
@@ -728,6 +742,9 @@ export function createDevOperationJournalService({
   powershellEffectProfile = REVIEWED_POWERSHELL_EFFECT_PROFILE,
   indexRefreshRecoveryProfile = REVIEWED_INDEX_REFRESH,
   backgroundRecovery = false,
+  verificationTimingObserver = process.env.NEXA_JOURNAL_VERIFY_TIMING === "1"
+    ? (record) => console.error("[nexa-journal-verify-timing] " + JSON.stringify(record))
+    : undefined,
 } = {}) {
   if (!Number.isSafeInteger(lockAcquireTimeoutMs) || lockAcquireTimeoutMs < 1) {
     throw new Error("lockAcquireTimeoutMs must be a positive safe integer.");
@@ -741,6 +758,13 @@ export function createDevOperationJournalService({
   // Only successfully classified snapshots are cached; public results never alias them.
   let verifiedSnapshot = null;
   let verificationInFlight = null;
+
+  // Opt-in numeric observations only. No paths, identities, event contents, or
+  // policy data. Observer failures cannot influence verification decisions.
+  function publishVerificationTiming(timing) {
+    if (!timing) return;
+    try { verificationTimingObserver(Object.freeze({ ...timing })); } catch {}
+  }
   const workspaceMutationState = new Map();
   const recoveringOperations = new Map();
   let recoveryTimer = null;
@@ -787,11 +811,19 @@ export function createDevOperationJournalService({
     return left.files.every((fileName, index) => fileName === right.files[index]);
   }
 
-  async function captureSnapshot(eventsPath) {
+  async function captureSnapshot(eventsPath, timing) {
+    const lockStart = timing && performance.now();
     const lockHandle = await acquireJournalLock(lockPath, { timeoutMs: lockAcquireTimeoutMs });
+    if (timing) timing.lock_wait_ms += performance.now() - lockStart;
     try {
       const head = await readHead(headPath);
+      const listStart = timing && performance.now();
       const files = await listEventFiles(eventsPath);
+      if (timing) {
+        timing.enumeration_ms += performance.now() - listStart;
+        timing.enumerated_files += files.length;
+        timing.capture_count += 1;
+      }
       if (files.length > DEV_JOURNAL_MAX_RECOVERY_SCAN) throw new Error(`Journal scan exceeds ${DEV_JOURNAL_MAX_RECOVERY_SCAN} events.`);
       if (files.length !== head.latest_sequence) {
         throw new Error("Journal event-file snapshot cardinality does not match the captured head sequence.");
@@ -806,13 +838,14 @@ export function createDevOperationJournalService({
     }
   }
 
-  async function verifySnapshotExtension({ eventsPath, base, snapshot }) {
+  async function verifySnapshotExtension({ eventsPath, base, snapshot, timing }) {
     if (snapshot.files.length < base.files.length) throw new Error("Journal event-file snapshot moved backwards during verification.");
     for (let index = 0; index < base.files.length; index += 1) {
       if (snapshot.files[index] !== base.files[index]) throw new Error("Journal event-file snapshot changed a previously captured immutable prefix.");
     }
     // Names/head alone cannot prove that an immutable prefix survived. Check every
     // cached file's identity and nanosecond metadata, including on catch-up passes.
+    const prefixStart = timing && performance.now();
     const prefixChecks = await mapJournalFilesBounded(base.files, async (fileName, index) => {
       const info = await lstat(path.join(eventsPath, fileName), { bigint: true });
       if (info.isSymbolicLink() || !info.isFile()
@@ -820,6 +853,10 @@ export function createDevOperationJournalService({
         throw new Error(`Journal event-file snapshot changed a previously verified immutable prefix: ${fileName}.`);
       }
     });
+    if (timing) {
+      timing.prefix_metadata_ms += performance.now() - prefixStart;
+      timing.prefix_files_checked += base.files.length;
+    }
     for (const check of prefixChecks) if (check.error) throw check.error;
     let previousHash = base.head.latest_event_hash;
     let previousSequence = base.head.latest_sequence;
@@ -827,6 +864,7 @@ export function createDevOperationJournalService({
     const versions = [...base.versions];
     const seenSequence = new Set(events.map((event) => event.sequence));
     const suffix = snapshot.files.slice(base.files.length);
+    const suffixStart = timing && performance.now();
     const loaded = await mapJournalFilesBounded(suffix, async (fileName) => {
       const filePath = path.join(eventsPath, fileName);
       const beforeInfo = await lstat(filePath, { bigint: true });
@@ -842,6 +880,10 @@ export function createDevOperationJournalService({
       }
       return { event, version };
     });
+    if (timing) {
+      timing.suffix_load_ms += performance.now() - suffixStart;
+      timing.suffix_files_loaded += suffix.length;
+    }
     // Parallel loading never decides sequence, chain, or the first failing event.
     for (let index = 0; index < suffix.length; index += 1) {
       const fileName = suffix[index];
@@ -1087,7 +1129,9 @@ export function createDevOperationJournalService({
     if(head.stdout.trim()!=="570563664d351017d87dd0f13961ed5f7d34e4ab")fail();
   }
 
-  const validateResolution=(events,input)=>input?.resolution_kind===TRPG_RESUME_KIND
+  const validateResolution=(events,input)=>input?.resolution_kind===SCOPED_TEST_REJECTION_KIND
+    ?validateScopedTestRejectionResolution(events,input)
+    :input?.resolution_kind===TRPG_RESUME_KIND
     ?validateTrpgResumeResolution(events,input)
     :input?.resolution_kind===TRPG_LAUNCH_RESOLUTION
     ?validateTrpgLaunchResolution(events,input)
@@ -1133,10 +1177,10 @@ export function createDevOperationJournalService({
       const workerRefresh=proof.resolution_kind==="completed_powershell_observation"&&proof.operation_id===REVIEWED_PI_WORKER_REFRESH.operation_id;
       if (archived && (event !== archived.receipt || admission !== archived.admission))
         throw new Error("INVALID_TERMINAL_RESOLUTION");
-      if((["completed_git_commit", WORKSTREAM_STALE_RESOLUTION, WORKSTREAM_COMMITTED_RESOLUTION, WORKSTREAM_METADATA_LIMIT_RESOLUTION, ISOLATION_RESOLUTION, POWERSHELL_EFFECT_RESOLUTION, INTEGRATION_PREFLIGHT_RESOLUTION, TRPG_LAUNCH_RESOLUTION, TRPG_RESUME_KIND].includes(proof.resolution_kind) || proof.resolution_kind==="completed_powershell_observation"&&[REVIEWED_INTERRUPTED_LAUNCHER.operation_id,REVIEWED_PI_WORKER_REFRESH.operation_id].includes(proof.operation_id)) && (
+      if(([SCOPED_TEST_REJECTION_KIND, "completed_git_commit", WORKSTREAM_STALE_RESOLUTION, WORKSTREAM_COMMITTED_RESOLUTION, WORKSTREAM_METADATA_LIMIT_RESOLUTION, ISOLATION_RESOLUTION, POWERSHELL_EFFECT_RESOLUTION, INTEGRATION_PREFLIGHT_RESOLUTION, TRPG_LAUNCH_RESOLUTION, TRPG_RESUME_KIND].includes(proof.resolution_kind) || proof.resolution_kind==="completed_powershell_observation"&&[REVIEWED_INTERRUPTED_LAUNCHER.operation_id,REVIEWED_PI_WORKER_REFRESH.operation_id].includes(proof.operation_id)) && (
         admission?.reconciliation_key !== "resolution:" + started.operation_id
         || admission?.request_fingerprint_sha256 !== sha256Text(canonicalJson(proof))
-        || admission?.tool_name !== (proof.resolution_kind === TRPG_RESUME_KIND ? TRPG_RESUME_TOOL : proof.resolution_kind === TRPG_LAUNCH_RESOLUTION ? TRPG_LAUNCH_RESOLUTION_TOOL : proof.resolution_kind === "completed_powershell_observation" ? "pi.journal.resolve_completed_powershell" : proof.resolution_kind === INTEGRATION_PREFLIGHT_RESOLUTION ? "pi.journal.resolve_integration_preflight" : proof.resolution_kind === ISOLATION_RESOLUTION ? ISOLATION_RESOLUTION_TOOL : proof.resolution_kind === POWERSHELL_EFFECT_RESOLUTION ? "pi.journal.resolve_powershell_effect" : proof.resolution_kind === WORKSTREAM_COMMITTED_RESOLUTION
+        || admission?.tool_name !== (proof.resolution_kind === SCOPED_TEST_REJECTION_KIND ? SCOPED_TEST_REJECTION_TOOL : proof.resolution_kind === TRPG_RESUME_KIND ? TRPG_RESUME_TOOL : proof.resolution_kind === TRPG_LAUNCH_RESOLUTION ? TRPG_LAUNCH_RESOLUTION_TOOL : proof.resolution_kind === "completed_powershell_observation" ? "pi.journal.resolve_completed_powershell" : proof.resolution_kind === INTEGRATION_PREFLIGHT_RESOLUTION ? "pi.journal.resolve_integration_preflight" : proof.resolution_kind === ISOLATION_RESOLUTION ? ISOLATION_RESOLUTION_TOOL : proof.resolution_kind === POWERSHELL_EFFECT_RESOLUTION ? "pi.journal.resolve_powershell_effect" : proof.resolution_kind === WORKSTREAM_COMMITTED_RESOLUTION
           ? "pi.journal.resolve_workstream_committed" : proof.resolution_kind === WORKSTREAM_METADATA_LIMIT_RESOLUTION ? "pi.journal.resolve_workstream_metadata_limit" : proof.resolution_kind === WORKSTREAM_STALE_RESOLUTION
           ? "pi.journal.resolve_workstream_stale" : "pi.journal.resolve_completed_git_commit")
         || event.tool_name !== admission.tool_name || admission.sequence <= terminal.sequence || event.sequence <= admission.sequence
@@ -1246,15 +1290,28 @@ export function createDevOperationJournalService({
   }
 
   async function verifyStableSnapshot() {
+    const startedAt = performance.now();
+    const timing = typeof verificationTimingObserver === "function" ? {
+      schema_version: 1, warm: verifiedSnapshot !== null, completed: false,
+      passes: 0, capture_count: 0, enumerated_files: 0, prefix_files_checked: 0,
+      suffix_files_loaded: 0, lock_wait_ms: 0, enumeration_ms: 0,
+      prefix_metadata_ms: 0, suffix_load_ms: 0, classification_ms: 0,
+    } : null;
     try {
       const { eventsPath } = await ensureStorageRoot(storageRoot);
       let verified = verifiedSnapshot ?? { head: emptyHead(), files: [], events: [], versions: [] };
-      let snapshot = await captureSnapshot(eventsPath);
+      let snapshot = await captureSnapshot(eventsPath, timing);
       for (let pass = 0; pass < DEV_JOURNAL_VERIFY_MAX_CATCHUP_PASSES; pass += 1) {
-        verified = await verifySnapshotExtension({ eventsPath, base: verified, snapshot });
-        const confirmation = await captureSnapshot(eventsPath);
+        if (timing) timing.passes += 1;
+        verified = await verifySnapshotExtension({ eventsPath, base: verified, snapshot, timing });
+        const confirmation = await captureSnapshot(eventsPath, timing);
         if (snapshotsEqual(snapshot, confirmation)) {
+          const classificationStart = timing && performance.now();
           const result = classifyVerifiedSnapshot(verified);
+          if (timing) {
+            timing.classification_ms += performance.now() - classificationStart;
+            timing.completed = true;
+          }
           verifiedSnapshot = verified;
           return result;
         }
@@ -1268,27 +1325,42 @@ export function createDevOperationJournalService({
       reconciliationRequired = true;
       lastHealthError = error.message;
       throw error;
+    } finally {
+      if (timing) {
+        timing.total_ms = performance.now() - startedAt;
+        publishVerificationTiming(timing);
+      }
     }
   }
 
-  async function verify() {
-    // The initial readiness check and the first tool call can overlap. Share the
-    // in-progress disk verification, including its live head confirmation.
-    verificationInFlight ??= verifyStableSnapshot().finally(() => {
+  // This private result never leaves the service without a detached copy.
+  // Narrow readers may select records before copying; all callers still
+  // participate in a fresh physical verification with live head confirmation.
+  async function verifyShared() {
+    verificationInFlight ??= traceSpan('journal.full_verify',()=>verifyStableSnapshot()).finally(() => {
       verificationInFlight = null;
     });
-    return structuredClone(await verificationInFlight);
+    return verificationInFlight;
   }
 
-  async function append(input, {beforeAppend} = {}) {
+  async function verify() {
+    return structuredClone(await verifyShared());
+  }
+
+  async function append(input, {beforeAppend, initialVerification} = {}) {
     if (runtimeHealth === "corrupt") throw new Error(`JOURNAL_CORRUPT: ${lastHealthError ?? "journal integrity failure"}`);
     const { eventsPath } = await ensureStorageRoot(storageRoot);
     // Reuse the verified immutable snapshot and the same head-CAS contract as
     // Pi projection publication. No event-body I/O runs under the append lock.
     for (let pass = 0; pass < DEV_JOURNAL_VERIFY_MAX_CATCHUP_PASSES; pass += 1) {
-      const verification = await verify();
+      // begin()/terminal() already obtained a fresh, detached physical
+      // verification for this very append. Consume it only for the first CAS
+      // attempt; never cache it for a later operation or accept it from MCP.
+      // On head drift, repeat full physical verification as before.
+      const verification = pass === 0 && initialVerification ? initialVerification : await verify();
       const lockHandle = await acquireJournalLock(lockPath, { timeoutMs: lockAcquireTimeoutMs });
       try {
+        if (runtimeHealth === "corrupt") throw new Error(`JOURNAL_CORRUPT: ${lastHealthError ?? "journal integrity failure"}`);
         const head = await readHead(headPath);
         if (canonicalJson(head) !== canonicalJson(verification.head)) continue;
         await beforeAppend?.(verification);
@@ -1453,7 +1525,8 @@ export function createDevOperationJournalService({
   }
 
   async function readProductionRoutes() {
-    return (await verify()).events.filter(event => event.operation_type === "pi_production_route" && event.stage === "operation_completed");
+    return structuredClone((await verifyShared()).events.filter(event =>
+      event.operation_type === "pi_production_route" && event.stage === "operation_completed"));
   }
 
   // Route decisions reuse the Development Journal append lock and durable hash chain.
@@ -1509,24 +1582,63 @@ export function createDevOperationJournalService({
   }
 
   async function readExecutionProjections() {
-    return executionProjectionEvents((await verify()).events);
+    return structuredClone(executionProjectionEvents((await verifyShared()).events));
   }
 
   // STARTED + COMPLETED share the existing append lock and one head publication.
   // Partial publication fails the existing cardinality/hash checks after restart.
   // No long-lived development operation is retained for a logical Pi lifecycle.
-  async function appendExecutionProjection(value, { expected_revision, validateHistory, admissionGuard } = {}) {
-    const record = normalizeExecutionProjection(value);
+  async function appendExecutionProjection(value, options = {}) {
+    return appendExecutionProjectionInternal(value, options);
+  }
+
+  // Host-only non-admission transition. Derive the next record from the exact
+  // freshly verified history inside this append attempt; never accept a caller
+  // snapshot or a cache token. The callback receives detached history and is
+  // repeated only if the head CAS loses to a concurrent publication.
+  async function transitionExecutionProjection(deriveRecord, options = {}) {
+    if (typeof deriveRecord !== "function" || !Number.isSafeInteger(options.expected_revision)
+      || options.expected_revision < 1 || options.admissionGuard !== undefined
+      || typeof options.recoverOnReadFailure !== "boolean") throw new Error("Invalid Pi transition binding.");
+    return appendExecutionProjectionInternal(undefined, options, deriveRecord);
+  }
+
+  async function appendExecutionProjectionInternal(value, { expected_revision, validateHistory, admissionGuard,
+    recoverOnReadFailure = false, bootstrapPolicyBinding } = {}, deriveRecord) {
+    const suppliedRecord = deriveRecord ? null : normalizeExecutionProjection(value);
     if (!Number.isSafeInteger(expected_revision) || expected_revision < 0
       || typeof validateHistory !== "function") throw new Error("Invalid Pi persistence binding.");
+    if (bootstrapPolicyBinding !== undefined && (expected_revision !== 0 || !suppliedRecord?.intent.bootstrap
+      || typeof admissionGuard !== "function" || !validPiBootstrapPolicyBinding(bootstrapPolicyBinding))) {
+      throw new Error("Invalid Pi bootstrap policy binding.");
+    }
     for (let pass = 0; pass < DEV_JOURNAL_VERIFY_MAX_CATCHUP_PASSES; pass += 1) {
-      await assertMutationAllowed();
-      const verification = await verify();
+      // Preserve the writer's original read-time recovery semantics, but never
+      // replay a callback or publication after a write error. A recovery is
+      // attempted only on the initial physical read, before deriving anything.
+      let verification;
+      if (deriveRecord && pass === 0 && recoverOnReadFailure) {
+        let verified;
+        try { verified = await verify(); }
+        catch (error) {
+          if (error?.code === "JOURNAL_APPEND_BUSY" || isTransientJournalVerificationError(error)) throw error;
+          try {
+            await recoverExecutionPublication({validateHistory});
+            verified = await verify();
+          } catch { throw Object.assign(new Error("CORRUPT_STATE"), {code:"CORRUPT_STATE"}); }
+        }
+        verification = checkVerifiedMutationAllowed(verified);
+      } else {
+        verification = await verifyMutationAllowed();
+      }
       const { eventsPath } = await ensureStorageRoot(storageRoot);
       // Validate the captured immutable history and candidate before taking the
       // append lock. Exact head CAS below discards this work on any publication.
       const history = executionProjectionEvents(verification.events);
       const latest = validateHistory(history);
+      const record = deriveRecord
+        ? normalizeExecutionProjection(await deriveRecord(structuredClone({events:history,latest})))
+        : suppliedRecord;
       const existing = [...latest.values()].find(event => event.execution_projection.intent.intent_id === record.intent.intent_id);
       function conflict(code) { const error = new Error(code); error.code = code; throw error; }
       let publication = null, publicationFailure = null;
@@ -1543,6 +1655,10 @@ export function createDevOperationJournalService({
           logical_operation_id: record.state.operation_id, intent_id: record.intent.intent_id,
           action_type: record.action_type, state_revision: record.revision, projection_hash: record.projection_hash,
           ...([2, 3].includes(record.schema_version) ? { execution_schema_version: record.schema_version } : {}),
+          ...(bootstrapPolicyBinding === undefined ? {} : {
+            bootstrap_policy_sha256: bootstrapPolicyBinding.policy_sha256,
+            bootstrap_principal_sha256: bootstrapPolicyBinding.principal_sha256,
+          }),
           state_before: previous?.state.status ?? null, state_after: record.state.status,
           step_id: record.state.current_step, input_hash: record.state.intent_hash,
           result_hash: sha256Text(canonicalJson(record.state)),
@@ -1578,6 +1694,8 @@ export function createDevOperationJournalService({
       }
       const handle = await acquireJournalLock(lockPath, { timeoutMs: lockAcquireTimeoutMs });
       try {
+        if (runtimeHealth === "corrupt") throw new Error(`JOURNAL_CORRUPT: ${lastHealthError ?? "journal integrity failure"}`);
+        if (explicitDegraded) throw Object.assign(new Error(`JOURNAL_${runtimeHealth.toUpperCase()}: development mutation is blocked until journal reconciliation succeeds.`), {code:`JOURNAL_${runtimeHealth.toUpperCase()}`});
         const head = await readHead(headPath);
         if (canonicalJson(head) !== canonicalJson(verification.head)) continue;
         // Trusted host admission authority runs inside the same CAS/append lock as publication.
@@ -1977,18 +2095,26 @@ export function createDevOperationJournalService({
       });
   }
 
-  async function assertMutationAllowed() {
-    const verified = await verify();
+  async function verifyMutationAllowed() {
+    return checkVerifiedMutationAllowed(await verify());
+  }
+
+  function checkVerifiedMutationAllowed(verified) {
     if (explicitDegraded) {
       const error = new Error(`JOURNAL_${runtimeHealth.toUpperCase()}: development mutation is blocked until journal reconciliation succeeds.`);
       error.code = `JOURNAL_${runtimeHealth.toUpperCase()}`;
       throw error;
     }
     scheduleRecovery(verified);
+    return verified;
+  }
+
+  async function assertMutationAllowed() {
+    await verifyMutationAllowed();
   }
 
   async function begin(input = {}) {
-    await assertMutationAllowed();
+    const verification = await verifyMutationAllowed();
     const operationId = operationIdGenerator();
     if (!operationIdPattern.test(operationId)) throw new Error("Operation ID generator returned an invalid ID.");
     const context = getMcpOperationReconciliationContext();
@@ -2003,7 +2129,7 @@ export function createDevOperationJournalService({
       ...identity,
       operation_id: operationId,
       stage: "operation_started",
-    });
+    }, {initialVerification:verification});
     if (context?.reconciliation_key && !context.operation_id) context.operation_id = operationId;
     noteMutationStarted(event);
     await invalidateParentWorkspaceSnapshotAuthority(event);
@@ -2032,7 +2158,7 @@ export function createDevOperationJournalService({
       targets: input.targets ?? started.targets,
       links: input.links ?? started.links,
       result: input.result ?? {},
-    }, {beforeAppend:input.beforeAppend});
+    }, {beforeAppend:input.beforeAppend, initialVerification:verification});
     noteMutationTerminal(event);
     return event;
   }
@@ -2116,6 +2242,7 @@ export function createDevOperationJournalService({
 
   async function resolveTerminalMutation(input={}, resolutionKind=null, {dryRun=false,isolationLease=null}={}) {
     const isolation=resolutionKind===ISOLATION_RESOLUTION;
+    const scopedTestRejection=resolutionKind===SCOPED_TEST_REJECTION_KIND;
     const completedChild=resolutionKind==="completed_child_create";
     const completedPowershell=resolutionKind==="completed_powershell_observation";
     const completedGit=resolutionKind==="completed_git_commit";
@@ -2126,8 +2253,8 @@ export function createDevOperationJournalService({
     const trpgResume=resolutionKind===TRPG_RESUME_KIND;
     const integrationPreflight=resolutionKind===INTEGRATION_PREFLIGHT_RESOLUTION;
     const interruptedLauncher=completedPowershell&&input.operation_id===REVIEWED_INTERRUPTED_LAUNCHER.operation_id;
-    const evidenceBound=completedGit||workstreamStale||workstreamCommitted||powershellEffect||integrationPreflight||interruptedLauncher;
-    const resolutionFields=trpgResume?["resolution_kind","supervisor_log_sha256"]:isolation?["resolution_kind","original_request","observation","observation_sha256","authority_receipt"]:completedChild?["resolution_kind","expected_child_terminal_hash","observed_sha256"]
+    const evidenceBound=scopedTestRejection||completedGit||workstreamStale||workstreamCommitted||powershellEffect||integrationPreflight||interruptedLauncher;
+    const resolutionFields=scopedTestRejection?["resolution_kind"]:trpgResume?["resolution_kind","supervisor_log_sha256"]:isolation?["resolution_kind","original_request","observation","observation_sha256","authority_receipt"]:completedChild?["resolution_kind","expected_child_terminal_hash","observed_sha256"]
       :completedPowershell?["resolution_kind","expected_child_terminal_hash","expected_command_sha256","observed_exit_code"]
         :powershellEffect?["resolution_kind","parent_operation_id","parent_terminal_hash","child_operation_id","child_terminal_hash",
           "pi_claim_event_hash","test_started_event_hash","test_terminal_event_hash","profile_id"]
@@ -2170,17 +2297,18 @@ export function createDevOperationJournalService({
     if(!trpgResume&&(terminal.diagnostic.hostname!==os.hostname()||isProcessRunning(terminal.diagnostic.owner_pid)))
       throw new Error("RESOLUTION_OWNER_STILL_ACTIVE");
     const checkRecoveryEvidence=async snapshot=>{
-      if(!integrationPreflight&&!interruptedLauncher)return;
+      if(!integrationPreflight&&!interruptedLauncher&&!scopedTestRejection)return;
       validateResolution(snapshot.events,input);
       if(started.diagnostic.hostname!==os.hostname()||terminal.diagnostic.hostname!==os.hostname()
         ||isProcessRunning(started.diagnostic.owner_pid)||isProcessRunning(terminal.diagnostic.owner_pid)
         ||[...snapshot.active_operations,...snapshot.dangling_operations].some(id=>{
           const e=snapshot.events.find(e=>e.operation_id===id&&e.stage==="operation_started");
           return e?.operation_type!=="pi_terminal_resolution"||e.parent_operation_id!==started.operation_id
-            ||e.tool_name!==(interruptedLauncher?"pi.journal.resolve_completed_powershell":"pi.journal.resolve_integration_preflight")||e.result?.resolution_record!==canonicalJson(input)
+            ||e.tool_name!==(scopedTestRejection?SCOPED_TEST_REJECTION_TOOL:interruptedLauncher?"pi.journal.resolve_completed_powershell":"pi.journal.resolve_integration_preflight")||e.result?.resolution_record!==canonicalJson(input)
             ||e.diagnostic.hostname!==os.hostname()||e.diagnostic.owner_pid!==process.pid&&isProcessRunning(e.diagnostic.owner_pid);
         }))throw new Error("RESOLUTION_OWNER_STILL_ACTIVE");
-      if(interruptedLauncher)await inspectInterruptedLauncherEvidence(snapshot.events,input);
+      if(scopedTestRejection)await inspectReviewedScopedTestSource();
+      else if(interruptedLauncher)await inspectInterruptedLauncherEvidence(snapshot.events,input);
       else await inspectIntegrationPreflightEvidence(input);
     };
     const inspectShell=()=>inspectPowershellTarget(verification.events,input);
@@ -2198,7 +2326,7 @@ export function createDevOperationJournalService({
       if(started.diagnostic.hostname!==os.hostname()||isProcessRunning(started.diagnostic.owner_pid)
         ||unrelatedPending)
         throw new Error("RESOLUTION_OWNER_STILL_ACTIVE");
-      if(integrationPreflight||interruptedLauncher)await checkRecoveryEvidence(verification);
+      if(integrationPreflight||interruptedLauncher||scopedTestRejection)await checkRecoveryEvidence(verification);
       else if(powershellEffect) await inspectShell();
       else if(completedGit) await inspectCompletedGitCommit(started,terminal,input);
       else if(workstreamCommitted) await inspectWorkstreamCommittedResolution(resolutionEvidenceRoot,started,terminal,input,verification.events);
@@ -2216,6 +2344,7 @@ export function createDevOperationJournalService({
       if(canonicalJson(actual)!==canonicalJson(childDone.targets[0].after))throw new Error("RESOLUTION_PHYSICAL_STATE_CHANGED");
     }
     if(dryRun)return {verified:true,operation_id:started.operation_id,
+      ...(scopedTestRejection?{observed_effect:"scoped_test_rejected_before_execution"}:{}),
       ...(trpgResume?TRPG_RESUME_RESULT:powershellEffect?{observed_effect:"detached_all_gate_completed",shell_exit_code_observed:false}
         :(workstreamStale||workstreamCommitted)?{transaction_id:input.transaction_id}:{observed_commit:input.observed_commit})};
     const key="resolution:"+started.operation_id;
@@ -2224,13 +2353,13 @@ export function createDevOperationJournalService({
     let admission=verification.events.find(e=>e.reconciliation_key===key&&e.stage==="operation_started");
     if(!admission)try {
       admission=await append({operation_id:operationIdGenerator(),stage:"operation_started",
-        operation_type:"pi_terminal_resolution",tool_name:trpgResume?TRPG_RESUME_TOOL:integrationPreflight?"pi.journal.resolve_integration_preflight":isolation?ISOLATION_RESOLUTION_TOOL:powershellEffect?"pi.journal.resolve_powershell_effect":completedChild?"pi.journal.resolve_completed_child_create"
+        operation_type:"pi_terminal_resolution",tool_name:scopedTestRejection?SCOPED_TEST_REJECTION_TOOL:trpgResume?TRPG_RESUME_TOOL:integrationPreflight?"pi.journal.resolve_integration_preflight":isolation?ISOLATION_RESOLUTION_TOOL:powershellEffect?"pi.journal.resolve_powershell_effect":completedChild?"pi.journal.resolve_completed_child_create"
           :completedPowershell?"pi.journal.resolve_completed_powershell"
             :completedGit?"pi.journal.resolve_completed_git_commit"
               :workstreamCommitted?"pi.journal.resolve_workstream_committed"
               :workstreamMetadata?"pi.journal.resolve_workstream_metadata_limit":workstreamStale?"pi.journal.resolve_workstream_stale":"pi.journal.resolve_no_child_create",
         workspace_id:started.workspace_id,workstream_id:started.workstream_id,parent_operation_id:started.operation_id,
-        reconciliation_key:key,request_fingerprint_sha256:fingerprint,result:{resolution_record:canonicalJson(input)}}, {beforeAppend:trpgResume?checkTrpgResume:(integrationPreflight||interruptedLauncher)?checkRecoveryEvidence:powershellEffect?checkShell:checkIsolation});
+        reconciliation_key:key,request_fingerprint_sha256:fingerprint,result:{resolution_record:canonicalJson(input)}}, {beforeAppend:trpgResume?checkTrpgResume:(integrationPreflight||interruptedLauncher||scopedTestRejection)?checkRecoveryEvidence:powershellEffect?checkShell:checkIsolation});
       if(isolation)await isolationResolutionPublicationHook?.("after_admission");
       if(powershellEffect)await powershellResolutionPublicationHook?.("after_admission");
     }catch(error){if(error.code!=="RECONCILIATION_EXISTING_OPERATION")throw error;
@@ -2242,14 +2371,14 @@ export function createDevOperationJournalService({
     validateResolution(verification.events,input);
     await checkIsolation(verification);
     if(completedGit)await inspectCompletedGitCommit(started,terminal,input);
-    if(workstreamStale || workstreamCommitted || powershellEffect || integrationPreflight || interruptedLauncher) {
+    if(workstreamStale || workstreamCommitted || powershellEffect || integrationPreflight || interruptedLauncher || scopedTestRejection) {
       if(isProcessRunning(started.diagnostic.owner_pid) || isProcessRunning(terminal.diagnostic.owner_pid)
         || [...verification.active_operations,...verification.dangling_operations].some(id => {
           const event=verification.events.find(e=>e.operation_id===id&&e.stage==="operation_started");
           return event?.operation_type!=="pi_terminal_resolution" || event.parent_operation_id!==started.operation_id
             || event.result?.resolution_record!==canonicalJson(input);
         })) throw new Error("RESOLUTION_OWNER_STILL_ACTIVE");
-      if(integrationPreflight||interruptedLauncher)await checkRecoveryEvidence(verification);
+      if(integrationPreflight||interruptedLauncher||scopedTestRejection)await checkRecoveryEvidence(verification);
       else if(powershellEffect) await inspectShell();
       else if(workstreamCommitted) await inspectWorkstreamCommittedResolution(resolutionEvidenceRoot,started,terminal,input,verification.events);
       else await (workstreamMetadata?inspectWorkstreamMetadataLimitResolution:inspectWorkstreamStaleResolution)(resolutionEvidenceRoot,started,terminal,input);
@@ -2260,7 +2389,7 @@ export function createDevOperationJournalService({
         ...(trpgResume?TRPG_RESUME_RESULT:{}),
         ...(isolation&&input.observation.classification==='completed'?input.observation.witness.binding:{}),
         ...(powershellEffect?{observed_effect:"detached_all_gate_completed",shell_exit_code_observed:false}:{})},
-      ...(trpgResume?{beforeAppend:checkTrpgResume}:(integrationPreflight||interruptedLauncher)?{beforeAppend:checkRecoveryEvidence}:isolation?{beforeAppend:checkIsolation}:powershellEffect?{beforeAppend:checkShell}:{}),
+      ...(trpgResume?{beforeAppend:checkTrpgResume}:(integrationPreflight||interruptedLauncher||scopedTestRejection)?{beforeAppend:checkRecoveryEvidence}:isolation?{beforeAppend:checkIsolation}:powershellEffect?{beforeAppend:checkShell}:{}),
       ...(completedGit?{links:[{relation:"committed_by",commit:input.observed_commit}]}:{})});}
     catch(error){verification=await verify();event=resolvedTerminals(verification.events).get(started.operation_id);if(!event)throw error;}
     if(isolation)await isolationResolutionPublicationHook?.("after_completed");
@@ -2268,6 +2397,8 @@ export function createDevOperationJournalService({
     await verify();return {reconciled:false,event};
   }
 
+  const resolveScopedTestRejectionMutation=input=>resolveTerminalMutation(input,SCOPED_TEST_REJECTION_KIND);
+  const inspectScopedTestRejectionMutation=input=>resolveTerminalMutation(input,SCOPED_TEST_REJECTION_KIND,{dryRun:true});
   const resolveIntegrationPreflightMutation=input=>resolveTerminalMutation(input,INTEGRATION_PREFLIGHT_RESOLUTION);
   const inspectIntegrationPreflightMutation=input=>resolveTerminalMutation(input,INTEGRATION_PREFLIGHT_RESOLUTION,{dryRun:true});
   const resolveNoChildMutation=input=>resolveTerminalMutation(input);
@@ -2685,8 +2816,32 @@ function verifiedMcpTestResult(events,started,terminal) {
         const binding=lifecycle?{workstream_id:payload.workstream_id,workspace_id:payload.workspace_id,
           workstream_revision:payload.workstream_revision??payload.revision,base_head:payload.base_head,
           ...(payload.state?{state:payload.state}:{})}:{};
-        await complete(admission.operation_id, {result:{outcome:"intended_effect_observed",...binding},
-          links:lifecycle?[{relation:"produced",workstream_id:payload.workstream_id,workspace_id:payload.workspace_id}]:[]});
+        // Persist only bounded candidate facts for the managed lifecycle route.
+        // A blocked/stale/failed candidate may be a completed registry effect,
+        // but the Pi adapter independently requires positive success evidence.
+        // begin() returns a receipt, not the authoritative started event.
+        const admittedEvent = verification.events.find(event => event.operation_id === admission.operation_id
+          && event.stage === "operation_started");
+        const integrationPreparation = ["dev_workspace_integration_preflight", "dev_workspace_validate_integration"].includes(context.tool_name)
+          && workstreamIdPattern.test(payload.workstream_id ?? "") && workspaceIdPattern.test(payload.workspace_id ?? "")
+          && payload.workstream_id === admittedEvent?.workstream_id && payload.workspace_id === admittedEvent?.workspace_id
+          && /^dev_integration_[0-9]{8}-[0-9]{6}_[a-f0-9]{12}$/u.test(payload.integration_candidate_id ?? "")
+          && Number.isSafeInteger(payload.revision) && payload.revision > 0;
+        const candidateBinding = integrationPreparation ? {
+          workstream_id: payload.workstream_id, workspace_id: payload.workspace_id,
+          integration_candidate_id: payload.integration_candidate_id, revision: payload.revision,
+          state: payload.state, strategy: payload.strategy,
+          integration_commit: payload.integration_commit,
+          candidate_cleanup_pending: payload.integration_workspace?.cleanup_pending,
+          candidate_workspace_state: payload.integration_workspace?.state,
+          candidate_validation_passed: payload.validation_report?.passed,
+          candidate_validation_execution_ok: payload.validation_report?.execution_ok,
+          candidate_validation_timed_out: payload.validation_report?.timed_out,
+          candidate_validation_commit: payload.validation_report?.integration_commit,
+        } : {};
+        await complete(admission.operation_id, {result:{outcome:"intended_effect_observed",...binding,...candidateBinding},
+          links:lifecycle?[{relation:"produced",workstream_id:payload.workstream_id,workspace_id:payload.workspace_id}]
+            :integrationPreparation?[{relation:"related_to",integration_candidate_id:payload.integration_candidate_id}]:[]});
       }
       return { reconciled: false, value, operation: await getOperation({ operation_id: admission.operation_id }) };
     });
@@ -2866,6 +3021,8 @@ function verifiedMcpTestResult(events,started,terminal) {
     complete,
     fail,
     recover,
+    resolveScopedTestRejectionMutation,
+    inspectScopedTestRejectionMutation,
     resolveIntegrationPreflightMutation,
     inspectIntegrationPreflightMutation,
     resolveNoChildMutation,
@@ -2895,6 +3052,7 @@ function verifiedMcpTestResult(events,started,terminal) {
     appendProductionRoute,
     readExecutionProjections,
     appendExecutionProjection,
+    transitionExecutionProjection,
     recoverExecutionPublication,
     storageRoot,
   };
@@ -2906,6 +3064,7 @@ export const readDevProductionRoutes = () => defaultJournal.readProductionRoutes
 export const appendDevProductionRoute = (record, options) => defaultJournal.appendProductionRoute(record, options);
 export const readDevExecutionProjections = () => defaultJournal.readExecutionProjections();
 export const appendDevExecutionProjection = (value, options) => defaultJournal.appendExecutionProjection(value, options);
+export const transitionDevExecutionProjection = (deriveRecord, options) => defaultJournal.transitionExecutionProjection(deriveRecord, options);
 const snapshotFingerprintCacheByWorkspace = new Map();
 const snapshotFingerprintStateSet = new Set(["modified", "added", "untracked"]);
 

@@ -191,6 +191,7 @@ import {
   powershell_admin_run,
   powershell_run,
   powershell_isolated_run,
+  usesScopedAdminDispatcherRoot,
 } from "./mcp-powershell-maintenance-tools.mjs";
 import {
   DEV_WORKSTREAM_ID_PATTERN_SOURCE,
@@ -1189,14 +1190,14 @@ function devAdditionalFilesystemAuditChanges(tool, result) {
 async function auditedToolCall(tool, args, actor, authentication) {
   const {markIsolationBeforeDispatch}=await import('./mcp-workstream-prewrite-failure.mjs');
   const markBeforeHandler = error => markIsolationBeforeDispatch(markPowerShellPreDispatchFailure(error, tool.name));
-  let before;try{before=await auditSnapshotMap();}catch(error){throw markBeforeHandler(error);}
+  let before;try{before=await traceSpan('audit.snapshot_before',()=>auditSnapshotMap());}catch(error){throw markBeforeHandler(error);}
   const calledAt = new Date();
   const auditId = `MCP-AUDIT-${calledAt.toISOString().replace(/[-:.]/g, "").replace("T", "-").replace("Z", "")}-${hashText(`${tool.name}:${JSON.stringify(args)}:${calledAt.toISOString()}`).slice(0, 8).toUpperCase()}`;
   const auditIntentPath = path.join(mcpAuditIntentDir, `${auditId}.json`);
   let result;
   let effectiveArgs = args;
 
-  try{await atomicWriteFile(auditIntentPath, `${JSON.stringify({
+  try{await traceSpan('audit.intent_write',()=>atomicWriteFile(auditIntentPath, `${JSON.stringify({
     audit_id: auditId,
     created_at: calledAt.toISOString(),
     status: "started",
@@ -1207,7 +1208,7 @@ async function auditedToolCall(tool, args, actor, authentication) {
   }, null, 2)}\n`, {
     tool: "mcp-audit-intent",
     audit_id: auditId,
-  });}catch(error){throw markBeforeHandler(error);}
+  }));}catch(error){throw markBeforeHandler(error);}
 
   let handlerInvoked = false;
   try {
@@ -1217,7 +1218,7 @@ async function auditedToolCall(tool, args, actor, authentication) {
       throw new Error(guardError);
     }
     if (tool.name.startsWith("dev_") || ["powershell_run", "powershell_admin_run"].includes(tool.name)) {
-      await assertDevJournalMutationAllowed();
+      await traceSpan("audit.journal_guard",()=>assertDevJournalMutationAllowed());
     }
     await assertPiManagedMcpCall();
     result = await traceSpan("capability.execution",()=>{
@@ -1240,7 +1241,7 @@ async function auditedToolCall(tool, args, actor, authentication) {
     preservePowerShellPreDispatchFailure(error, result);
   }
 
-  const after = await auditSnapshotMap();
+  const after = await traceSpan('audit.snapshot_after',()=>auditSnapshotMap());
   const changed = diffAuditSnapshots(before, after);
   const patchChange = devApplyPatchAuditChange(tool, result);
   if (patchChange && !changed.some((item) => item.path === patchChange.path)) {
@@ -1265,14 +1266,14 @@ async function auditedToolCall(tool, args, actor, authentication) {
     confirmation_id: confirmationId(effectiveArgs),
     result: auditOutputSummary(result, tool.name),
   };
-  await commitFileTransaction("mcp-audit-complete", [
+  await traceSpan("audit.commit",()=>commitFileTransaction("mcp-audit-complete", [
     {
       type: "append",
       filePath: mcpAuditLogPath,
       content: `${JSON.stringify(auditRecord)}\n`,
     },
     { type: "delete", filePath: auditIntentPath },
-  ], { audit_id: auditId, tool_name: tool.name });
+  ], { audit_id: auditId, tool_name: tool.name }));
 
   return result;
 }
@@ -1836,9 +1837,9 @@ const devWorkspaceExecutionProperties = Object.freeze({
 
 import {CAPABILITY_DEFINITIONS, verifyPiWorkspaceShellScope, WINDOWS_APPROVED_SCRIPT_ID} from "./pi-execution-contract.mjs";
 import {beginPiWorkstreamBootstrap} from "./mcp-development-workstream-tools.mjs";
-import {isPiManagedMcpCall,assertPiManagedMcpCall} from "./pi-production-execution-controller.mjs";
+import {isPiManagedMcpCall,assertPiManagedMcpCall,getPiManagedBootstrapBinding} from "./pi-production-execution-controller.mjs";
 import {getMcpOperationReconciliationContext as getPiBootstrapReconciliation} from "./mcp-operation-reconciliation-context.mjs";
-import {createPiRuntimeCapabilityMetadata} from "./pi-runtime-capability-metadata.mjs";
+import {createPiRuntimeCapabilityMetadata,piRuntimeCapabilityAvailability} from "./pi-runtime-capability-metadata.mjs";
 const toolDefinitions = [
   {name:"dev_capability_get_schema",description:"Read bounded server-owned capability schema/version/hash metadata; no source-file access or dispatch.",risk:"read",annotations:{readOnlyHint:true},inputSchema:baseSchema({capability_name:{type:"string",maxLength:128},expected_schema_version:{type:"string",maxLength:16}},["capability_name"]),handler:async args=>jsonContent(piCapabilityMetadata.getSchema(args))},
   {name:"dev_capability_list",description:"Read bounded registered capability metadata. Does not select replacement tools or execute effects.",risk:"read",annotations:{readOnlyHint:true},inputSchema:baseSchema({capability_names:{type:"array",maxItems:64,uniqueItems:true,items:{type:"string",maxLength:128}},offset:{type:"integer",minimum:0,maximum:128},limit:{type:"integer",minimum:1,maximum:64}}),handler:async args=>jsonContent(piCapabilityMetadata.list(args))},
@@ -2157,7 +2158,7 @@ const toolDefinitions = [
   },
   {
     name: "dev_pi_execute_intent",
-    description: "Default engineering ingress. Routine work accepts intent_id, goal, registered isolated workspace_id and explicit requested_actions. When task grants are mandatory, a request without task_authorization_id can use an existing operator-approved host binding; missing or invalid bindings are denied. host_approved_engineering explicitly selects the same mechanism. standing_engineering uses a separately published operator-approved finite standing policy, explicit actions, and authenticated principal; absent, ambiguous, expired or revoked policy is denied. Commands require their existing explicit authorization and never use automatic binding. Pi derives mechanical contract fields for autonomous_engineering. Legacy autonomous PowerShell, authorized_engineering, and full ExecutionIntent inputs remain subject to server policy. reconcile_only needs the exact operation identity and context. Duplicate intents return durable state.",
+    description: "Default engineering ingress. Routine work accepts intent_id, goal, registered isolated workspace_id and explicit requested_actions. When task grants are mandatory, ordinary autonomous_engineering explicit actions without task_authorization_id select the independently approved standing policy for the authenticated principal and exact registered scope; only absence of any matching policy history permits a separate operator-approved host binding. Denial, expiry, revocation or invalid policy never triggers fallback. Legacy host_approved_engineering and standing_engineering remain explicit compatibility routes. Commands require their existing explicit authorization and never use automatic binding. Pi derives mechanical contract fields for autonomous_engineering. Legacy autonomous PowerShell, authorized_engineering, and full ExecutionIntent inputs remain subject to server policy. reconcile_only needs the exact operation identity and context. Duplicate intents return durable state.",
     risk: "high-risk-write",
     annotations: { readOnlyHint: false },
     inputSchema: baseSchema({ intent_json: { type: "string", minLength: 1, maxLength: 524288 } }, ["intent_json"]),
@@ -2167,12 +2168,13 @@ const toolDefinitions = [
         const {request_kind,...request}=intent;
         return jsonContent(await piProductionController.reconcileOnly(request));
       }
-      intent = await adaptPiEngineeringIngress(intent, {
+      intent = await traceSpan('pi.ingress_binding',()=>adaptPiEngineeringIngress(intent, {
         authentication, resolveWorkspace: resolveDevWorkspaceExecutionContext,
         approvalSource: piEngineeringApprovalSource,
         standingApprovalSource: piStandingAuthorizationReader.bind,
+        automaticStandingApprovalSource: piStandingAuthorizationReader.bindIfApplicable,
         requireTaskAuthorization: process.env.NEXA_PI_REQUIRE_TASK_AUTHORIZATION === "1",
-      });
+      }));
       return jsonContent(await piProductionController.submit(intent, { authentication }));
     },
   },
@@ -2214,8 +2216,9 @@ const toolDefinitions = [
       if ((!args.operation_id === !args.intent_id) || (args.bootstrap
         ? args.workstream_id!==undefined || args.workspace_id!==undefined
         : !args.workstream_id || !args.workspace_id)) throw new Error("PI_OPERATION_CONTEXT_REQUIRED");
-      return jsonContent(await piProductionController.inspectStatus({ ...(args.operation_id ? {operation_id: args.operation_id} : {intent_id: args.intent_id}),
-        context: { project_id: "writer_workbench", workstream_id: args.bootstrap?null:args.workstream_id, workspace_id: args.bootstrap?"dev_workspace_shared_repository_v1":args.workspace_id } }));
+      const selector = { ...(args.operation_id ? {operation_id: args.operation_id} : {intent_id: args.intent_id}),
+        context: { project_id: "writer_workbench", workstream_id: args.bootstrap?null:args.workstream_id, workspace_id: args.bootstrap?"dev_workspace_shared_repository_v1":args.workspace_id } };
+      return jsonContent(await (parentPiInspection?.inspect('operation',selector) ?? piProductionController.inspectStatus(selector)));
     },
   },
   {
@@ -2288,7 +2291,8 @@ const toolDefinitions = [
         if(!context?.reconciliation_key) throw new Error("BOOTSTRAP_IDEMPOTENCY_REQUIRED");
         const {mode,...bootstrapArgs}=args;
         if(mode!=="shared")throw new Error("PI_BOOTSTRAP_REQUIRES_SHARED_MODE");
-        return jsonContent(await beginPiWorkstreamBootstrap({...bootstrapArgs,bootstrap_id:context.reconciliation_key,request_fingerprint_sha256:context.request_fingerprint_sha256}));
+        return jsonContent(await beginPiWorkstreamBootstrap({...bootstrapArgs,bootstrap_id:context.reconciliation_key,request_fingerprint_sha256:context.request_fingerprint_sha256},
+          {bootstrapBinding:getPiManagedBootstrapBinding()}));
       }
       return jsonContent(await dev_workspace_begin_workstream(args));
     },
@@ -5930,7 +5934,8 @@ function writeMessage(message, framing = "line") {
 }
 
 const piCapabilityMetadata=createPiRuntimeCapabilityMetadata({tools:toolDefinitions,availability:name=>{
-  const definition=CAPABILITY_DEFINITIONS.find(c=>c.capability===name);return definition&&isToolAllowed(definition.tool)?"available":"unavailable";
+  const definition=CAPABILITY_DEFINITIONS.find(c=>c.capability===name);
+  return piRuntimeCapabilityAvailability({capability:name,toolAllowed:!!definition&&isToolAllowed(definition.tool),scopedDispatcher:usesScopedAdminDispatcherRoot()});
 }});
 const piProductionRoute = createPiProductionRouteStore();
 async function auditPiFallback(record) {
@@ -5942,6 +5947,11 @@ const piLifecycleScopeVerifier = createPiLifecycleScopeVerifier({
   getWorkstream: args => dev_workspace_get_workstream(args),
   getCheckpoint: args => dev_workspace_get_checkpoint(args),
   getOperation: args => dev_workspace_get_operation(args),
+  getIntegrationCandidate: args => dev_workspace_get_integration_candidate(args),
+  validationAllowed: async () => {
+    // Host-dependent integration suites have no protected-dispatcher route yet.
+    return !usesScopedAdminDispatcherRoot();
+  },
 });
 // The controller's default route is backed by the same authoritative Journal.
 // Retain piProductionRoute for guardPiDirectExecution below; do not substitute
@@ -5966,6 +5976,21 @@ const piProductionController = createPiProductionExecutionController({ transport
     return result.workspace ?? result;
   },
   validateCapabilityExpectation: args=>piCapabilityMetadata.validateExpectation(args),
+  verifyBootstrapOrigin: async ({step,fact,binding}) => {
+    if (!fact?.workstream_id || !fact?.workspace_id) return false;
+    const record = await dev_workspace_get_workstream({workstream_id:fact.workstream_id});
+    const metadata = record.metadata;
+    if (record.workstream_id!==fact.workstream_id || record.base_head!==fact.base_head
+      || metadata?.pi_bootstrap_operation_id!==binding.operation_id
+      || metadata?.pi_bootstrap_policy_sha256!==binding.policy_sha256) return false;
+    if (step.capability==="workspace.begin_workstream") {
+      return fact.workspace_id==="dev_workspace_shared_repository_v1"
+        && metadata.pi_bootstrap_id===step.idempotency_key;
+    }
+    return fact.workstream_id===step.arguments.workstream_id && fact.workspace_id===record.workspace_id
+      && metadata.pi_workspace_creation_key===step.idempotency_key
+      && metadata.pi_workspace_creation_bootstrap_operation_id===binding.operation_id;
+  },
   verifyScope: async ({context, step}) => {
     if(step.scope==="capability") return step.effect===false;
     if(step.scope==="bootstrap") return context.workstream_id===null && context.workspace_id==="dev_workspace_shared_repository_v1" && step.tool==="dev_workspace_begin_workstream";
@@ -6005,11 +6030,14 @@ const piProductionController = createPiProductionExecutionController({ transport
     return piLifecycleScopeVerifier({context, step});
   },
   requestTimeoutMs: 1800000, queryTimeoutMs: 300000,
-}, authorizeTask: createPiTaskPolicy({ authorizeStanding: piStandingAuthorizationReader.authorize }) });
+}, authorizeTask: createPiTaskPolicy({ authorizeStanding: piStandingAuthorizationReader.authorize }),
+  selectBootstrapStandingPolicy: process.env.NEXA_PI_REQUIRE_TASK_AUTHORIZATION === "1"
+    ? piStandingAuthorizationReader.selectForBootstrap : undefined,
+});
 async function callTool(params, authentication) {
   const name = params?.name;
   if(!workbenchTransportBoundary.isToolAllowed(name))throw new Error("GM_CONNECTION_TOOL_DENIED");
-  if (workspaceRoutingEnabledForProfile && (workspaceAwareDeveloperToolNames.has(name) || ["dev_workspace_begin_workstream","dev_workspace_update_workstream","dev_workspace_end_workstream","dev_workspace_create_isolated","dev_workspace_create_checkpoint","dev_workspace_integrate","dev_git_push","dev_pi_execute_readonly"].includes(name))) {
+  if (workspaceRoutingEnabledForProfile && (workspaceAwareDeveloperToolNames.has(name) || ["dev_workspace_begin_workstream","dev_workspace_update_workstream","dev_workspace_end_workstream","dev_workspace_create_isolated","dev_workspace_create_checkpoint","dev_workspace_integration_preflight","dev_workspace_validate_integration","dev_workspace_integrate","dev_git_push","dev_pi_execute_readonly"].includes(name))) {
     await guardPiDirectExecution({ route: piProductionRoute, tool: name, mutation: toolRegistry.get(name)?.risk !== "read", params, auditFallback: auditPiFallback, resolveWorkspace: resolveDevWorkspaceExecutionContext });
   }
   if (name === "dev_pi_execute_intent" && params?._meta?.reconciliation_key !== undefined) throw new Error("PI_INTENT_OWNS_IDEMPOTENCY");
@@ -6067,7 +6095,11 @@ async function callToolDirect(params, authentication) {
       admission_details: journalMutationDetails(tool.name, effectiveArgs, isPiManagedMcpCall()),
     resolve_workspace_scope: async () => {
         if (!mutationArgs.workspace_id) {
-          if(["dev_workspace_create_isolated","dev_workspace_update_workstream","dev_workspace_end_workstream"].includes(tool.name)) {
+          if (tool.name === "dev_workspace_validate_integration") {
+            const record = await dev_workspace_get_integration_candidate({integration_candidate_id: mutationArgs.integration_candidate_id});
+            return {workspace_id:record.workspace_id,workstream_id:record.workstream_id};
+          }
+          if(["dev_workspace_create_isolated","dev_workspace_update_workstream","dev_workspace_end_workstream","dev_workspace_integration_preflight"].includes(tool.name)) {
             const record=await dev_workspace_get_workstream({workstream_id:mutationArgs.workstream_id});
             return {workspace_id:record.workspace_id,workstream_id:record.workstream_id};
           }
@@ -6145,7 +6177,7 @@ async function dispatch(message) {
         },
       },
       serverInfo,
-      instructions: "Use tools/list and tools/call. Bounded development file and Git reads can run directly against their authorized workspace. Engineering routing is governed by dev_pi_execution_status. When pi_default is active, submit GPT-authored work through dev_pi_execute_intent with the operator-issued task_authorization_id when required, or explicit requested_actions using an existing operator-approved host binding. For independently approved ordinary isolated workspaces, standing_engineering can use an explicit action list without a task grant ID; the host derives and revalidates the pinned policy. A missing or invalid authorization does not permit execution. GPT decides, Pi schedules and records, MCP executes. Other direct engineering tools use diagnostic/emergency fallback metadata and mutations require a reconciliation_key. Consult persisted operation evidence after a Pi failure. High-risk writes retain their explicit confirmation guards." + (trpgGMBridge?.instruction ? " TRPG GM: " + trpgGMBridge.instruction : ""),
+      instructions: "Use tools/list and tools/call. Bounded development file and Git reads can run directly against their authorized workspace. Engineering routing is governed by dev_pi_execution_status. When pi_default is active, submit GPT-authored work through dev_pi_execute_intent using autonomous_engineering and explicit requested_actions for ordinary isolated work. The host selects and revalidates an existing standing policy, or an independent host binding only if no matching policy history exists. Use an operator-issued task_authorization_id for explicitly authorized operations when required; legacy explicit ingress names remain compatible. A missing or invalid authorization does not permit execution. GPT decides, Pi schedules and records, MCP executes. Other direct engineering tools use diagnostic/emergency fallback metadata and mutations require a reconciliation_key. Consult persisted operation evidence after a Pi failure. High-risk writes retain their explicit confirmation guards." + (trpgGMBridge?.instruction ? " TRPG GM: " + trpgGMBridge.instruction : ""),
     });
   }
 
@@ -6611,8 +6643,9 @@ if(process.argv.includes('--pi-worker')){
   await runPiDurableWorker({controller:piProductionController,ready:async()=>{
    void runtimeComponents.start();
    await runtimeComponents.ensure("journal");
-   detachInspection = attachPiInspector(process, view => view === 'route'
-     ? piProductionController.status() : dev_workspace_journal_status());
+   detachInspection = attachPiInspector(process, (view,selector) => view === 'route'
+     ? piProductionController.status() : view === 'operation'
+       ? piProductionController.inspectStatus(selector) : dev_workspace_journal_status());
   }});
  } finally {
   detachInspection();

@@ -768,7 +768,14 @@ try {
   // C7: reproduce actual Phase89B evidence through the public HTTP
   // transport, not a direct programmatic Formal function. Two prior turns
   // are produced by the existing Phase86 controlled appraisal fixture.
-  const { initial: moodInitial, actors: moodActors } = await import("../phase86/phase86-native-fixture.mjs");
+  const { initial: moodTemplate, actors: templateActors } = await import("../phase86/phase86-native-fixture.mjs");
+  // This fixture crosses the real HTTP parent, so use registered identities;
+  // do not weaken the production identity gate or use fixture-only fallback.
+  const moodOwner = actor;
+  const moodOther = "伊萊亞斯・諾爾";
+  const renameMoodActor = value => value.replaceAll("Alice", moodOwner).replaceAll("Bob", moodOther);
+  const moodInitial = JSON.parse(renameMoodActor(JSON.stringify(moodTemplate)));
+  const moodActors = templateActors.map(renameMoodActor);
   const { beginWorldSimulationSession } = await import("../../server/src/world-simulation-session-service.mjs");
   const { runWorldSimulationTurn } = await import("../../server/src/world-simulation-loop-service.mjs");
   const moodSession = await beginWorldSimulationSession({
@@ -785,7 +792,7 @@ try {
         return [{
           context_ref: view.context_ref, concern_ref: view.concerns[0].concern_ref,
           ...(prior ? { reappraises_ref: prior.prior_appraisal_ref } : {}),
-          goal_congruence: view.character === "Alice" ? "hinders" : "helps",
+          goal_congruence: view.character === moodOwner ? "hinders" : "helps",
           expectedness: prior ? "expected" : "unexpected",
           coping_potential: prior ? "possible" : "limited",
           interpretation: view.character + " fixture affective meaning",
@@ -821,8 +828,8 @@ try {
     const field = task.response_contract.output_field;
     assert.ok(Object.hasOwn(publicResponseProperties, field));
     assert.equal(JSON.stringify(decision).includes("SECRET_C7_PUBLIC_MOOD_CAUSE"), false);
-    const values = field === "mood_interpretations" && decision.character_input.character === "Alice"
-      ? [{ subjective_mood_label: "uneasy", interpretation: "Repeated obstruction still leaves Alice feeling unsettled.",
+    const values = field === "mood_interpretations" && decision.character_input.character === moodOwner
+      ? [{ subjective_mood_label: "uneasy", interpretation: "Repeated obstruction still leaves me feeling unsettled.",
         supporting_evidence_refs: task.persistent_affective_tone_evidence.map(item => item.evidence_ref) }]
       : [];
     if (values.length) {
@@ -845,10 +852,14 @@ try {
     assert.ok(++rounds < 40);
   }
   assert.equal(authoredMood, 1);
-  assert.equal(moodSurface.current_decision.character_input.character, "Alice");
-  assert.ok(JSON.stringify(moodSurface.current_decision.character_input.cognition.persistent_mood_context).includes("uneasy"));
+  let observedMood = false;
   assert.equal((await getWorldSimulationState(moodSid)).state_hash, moodBefore.state_hash);
   while (moodSurface.current_decision) {
+    const packet = moodSurface.current_decision.character_input;
+    if (packet.character === moodOwner) {
+      assert.ok(JSON.stringify(packet.cognition.persistent_mood_context).includes("uneasy"));
+      observedMood = true;
+    } else assert.equal(JSON.stringify(packet.cognition.persistent_mood_context ?? {}).includes("uneasy"), false);
     moodSurface = parseToolResult(await childB.callTool({
       name: "chatgpt_bridge_submit_world_character_action", arguments: {
         prepared_turn_handle: moodSurface.prepared_turn_handle,
@@ -857,6 +868,7 @@ try {
     }));
     assert.equal(moodSurface.ok, true, JSON.stringify(moodSurface));
   }
+  assert.equal(observedMood, true);
   const moodResolved = parseToolResult(await childB.callTool({
     name: "chatgpt_bridge_resolve_world_turn", arguments: { prepared_turn_handle: moodSurface.prepared_turn_handle },
   }));

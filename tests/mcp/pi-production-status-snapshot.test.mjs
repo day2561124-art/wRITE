@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {mkdtemp,rm,readFile} from 'node:fs/promises';
+import {mkdtemp,rm,readFile,readdir,writeFile} from 'node:fs/promises';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {randomUUID} from 'node:crypto';
@@ -10,6 +10,7 @@ import {createDevOperationJournalService} from '../../server/src/mcp-development
 import {createPiProductionRouteStore} from '../../server/src/pi-production-execution-route.mjs';
 import {createPiProductionExecutionController,projectVerifiedPiJournalHistory} from '../../server/src/pi-production-execution-controller.mjs';
 import {REQUIRED_DECISION_BOUNDARIES} from '../../server/src/pi-execution-contract.mjs';
+import {createPiReliableExecutionStore} from '../../server/src/pi-reliable-execution-store.mjs';
 
 const context={project_id:'writer_workbench',workstream_id:'dev_workstream_20261003-153931_7730524b821e',workspace_id:'dev_workspace_65ed265de3494399b7ad40b2'};
 const intent=id=>({schema_version:1,intent_id:id,goal:'Inspect precise durable state',context,constraints:['Preserve scope'],
@@ -121,6 +122,16 @@ const transport={callTool:async()=>{throw Error('STATUS_MUST_NOT_DISPATCH');},
  queryOperation:async()=>({reconciliation_state:'unknown'})};
 const host=createPiProductionExecutionController({transport});
 const created=await host.admit(sourceIntent);
+const admissionTrace=[];const admissionListener=e=>admissionTrace.push(e);
+requestTraceChannel.subscribe(admissionListener);
+try {
+  const submitted=await runRequestTrace(randomUUID(),()=>host.submit({...sourceIntent,intent_id:'production-default-single-admission'}));
+  assert.equal(submitted.state.status,'CREATED');
+} finally {
+  requestTraceChannel.unsubscribe(admissionListener);
+}
+assert.equal(admissionTrace.filter(e=>e.stage==='journal.projection_read').length,1,'prepare and admission preflight share one verified read');
+assert.equal(admissionTrace.filter(e=>e.stage==='journal.projection_append').length,1,'admission still verifies and publishes through append');
 const trace=[];const listener=e=>trace.push(e);requestTraceChannel.subscribe(listener);
 let before;
 try{before=await runRequestTrace(randomUUID(),()=>host.inspectStatus({operation_id:created.state.operation_id,context}));}
@@ -168,6 +179,31 @@ test('one verified Journal snapshot preserves execution and route semantics',asy
   assert.equal(after.chain_verified,true);
 });
 
+test('prepared admission cannot replace newer Journal state or a rejected admission guard',async t=>{
+  const f=await fixture(t),input=intent('admission-snapshot-stale');
+  const verified=projectVerifiedPiJournalHistory((await f.journal.verify()).events);
+  const initialAdmissionHistory={events:verified.projections,latest:verified.latest};
+  const created=await f.host.admit(input);
+  const newState=await f.host.execute(input);
+  assert.equal(newState.state.status,'COMPLETED');
+
+  function store(admissionGuard){
+    return createPiReliableExecutionStore({journal:f.journal,initialAdmissionHistory,admissionGuard});
+  }
+  const later=await store(async({existing})=>{
+    assert.equal(existing.execution_projection.projection_hash,newState.projection_hash);
+  }).admit(input);
+  assert.equal(later.state.operation_id,created.state.operation_id);
+  assert.equal(later.projection_hash,newState.projection_hash);
+  await assert.rejects(store(async()=>{}).admit({...input,goal:'altered caller request'}),{code:'INTENT_ID_CONFLICT'});
+
+  const before=await f.journal.status();
+  await assert.rejects(store(async()=>{
+    throw Object.assign(new Error('PERMISSION_DENIED'),{code:'PERMISSION_DENIED'});
+  }).admit(intent('admission-still-guarded')),{code:'PERMISSION_DENIED'});
+  assert.equal((await f.journal.status()).latest_event_hash,before.latest_event_hash);
+});
+
 test('snapshot semantic projection rejects changed data even after physical verification',async t=>{
   const f=await fixture(t);await f.host.admit(intent('unified-snapshot-corruption'));
   const raw=(await f.journal.verify()).events;
@@ -190,4 +226,78 @@ test('explicitly injected route remains authoritative, not the production defaul
   const result=await f.host.inspectStatus({intent_id:i.intent_id,context});
   assert.equal(result.route.mode,'pi_default');
   assert.deepEqual(f.counts,{projections:1,routes:1,dispatch:0});
+});
+
+test('projection append shares only the same attempt fresh mutation verification',async t=>{
+  const root=await mkdtemp(path.join(os.tmpdir(),'pi-projection-single-verify-'));
+  t.after(async()=>{await rm(root,{recursive:true,force:true});});
+  const storageRoot=path.join(root,'journal'),timings=[],attempts=[];
+  const journal=createDevOperationJournalService({
+    storageRoot,verificationTimingObserver:record=>timings.push(record),
+  });
+  let lastArgs;
+  const store=createPiReliableExecutionStore({journal:{
+    ...journal,appendExecutionProjection:async(...args)=>{
+      lastArgs=args;
+      const before=timings.length;
+      const event=await journal.appendExecutionProjection(...args);
+      attempts.push(timings.slice(before));
+      return event;
+    },
+  }});
+  const first=await store.admit(intent('single-verify-first'));
+  const second=await store.admit(intent('single-verify-second'));
+  assert.notEqual(first.state.operation_id,second.state.operation_id);
+  assert.deepEqual(attempts.map(rows=>rows.length),[1,1],
+    'one fresh physical verification per uncontended projection publication attempt');
+  assert(attempts.every(rows=>rows[0].completed));
+  assert.equal(attempts[1][0].prefix_files_checked,2);
+  const verified=await journal.verify();
+  assert.equal(verified.head.latest_sequence,4);
+  assert.equal(verified.active_operations.length,0);
+  assert.equal(verified.dangling_operations.length,0);
+  const headPath=path.join(storageRoot,'head.json');
+  const headBefore=await readFile(headPath,'utf8');
+  const eventsPath=path.join(storageRoot,'events');
+  const filename=(await readdir(eventsPath)).sort()[0];
+  const file=path.join(eventsPath,filename);
+  await writeFile(file,(await readFile(file,'utf8'))+' ');
+  // Even an exact duplicate admission must verify the physical prefix anew.
+  await assert.rejects(journal.appendExecutionProjection(...lastArgs),/immutable prefix/u);
+  assert.equal(await readFile(headPath,'utf8'),headBefore);
+});
+
+test('narrow verified readers return detached records and still reject unrelated prefix tampering',async t=>{
+  const root=await mkdtemp(path.join(os.tmpdir(),'pi-filtered-journal-read-'));
+  t.after(async()=>{await rm(root,{recursive:true,force:true});});
+  const storageRoot=path.join(root,'journal'),timings=[];
+  const journal=createDevOperationJournalService({storageRoot,
+    verificationTimingObserver:record=>timings.push(record)});
+  const unrelated=await journal.begin({operation_type:'fixture',tool_name:'dev_fixture'});
+  await journal.complete(unrelated.operation_id);
+  const route=createPiProductionRouteStore({journal});
+  await route.change({mode:'pi_default',expected_revision:0,
+    decision_id:'gpt-filtered-read-fixture',gate_hash:'a'.repeat(64)},{validateGate:async()=>true});
+  const store=createPiReliableExecutionStore({journal});
+  await store.admit(intent('filtered-read-fixture'));
+  const expected=await journal.verify();
+  const before=timings.length;
+  const [routes,projections]=await Promise.all([journal.readProductionRoutes(),journal.readExecutionProjections()]);
+  assert.equal(timings.length-before,1,'concurrent narrow readers share physical verification');
+  assert.equal(timings.at(-1).prefix_files_checked,expected.events.length);
+  assert.deepEqual(routes,expected.events.filter(e=>e.operation_type==='pi_production_route'&&e.stage==='operation_completed'));
+  assert.deepEqual(projections,expected.events.filter(e=>e.execution_projection!==undefined));
+  routes[0].result.route_record='{}';
+  projections[0].execution_projection.intent.goal='poisoned';
+  assert.deepEqual(await journal.verify(),expected,'narrow outputs never alias the verified cache');
+  const file=path.join(storageRoot,'events',(await readdir(path.join(storageRoot,'events'))).sort()[0]);
+  await writeFile(file,(await readFile(file,'utf8'))+' ');
+  const headPath=path.join(storageRoot,'head.json');
+  const headBefore=await readFile(headPath,'utf8');
+  const outcomes=await Promise.allSettled([journal.readProductionRoutes(),journal.readExecutionProjections()]);
+  for(const outcome of outcomes){
+    assert.equal(outcome.status,'rejected');
+    assert.match(outcome.reason.message,/immutable prefix/u);
+  }
+  assert.equal(await readFile(headPath,'utf8'),headBefore,'observational reads never publish a new head');
 });

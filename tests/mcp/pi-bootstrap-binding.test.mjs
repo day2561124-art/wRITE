@@ -87,3 +87,24 @@ test('GPT terminal workstream action is revision-bound and its completed duplica
  const duplicate=await createPiReliableExecutionEngine({store,adapter:a}).execute(v);assert.equal(duplicate.state.operation_id,first.state.operation_id);assert.equal(calls,1);
  v.intent_id+='-forged';v.requested_actions[0].idempotency_key+='-forged';const refused=await createPiReliableExecutionEngine({store,adapter:a}).execute(v);assert.equal(refused.state.status,'BLOCKED');assert.equal(calls,1);
 });
+
+test("bound bootstrap rejects deduplicated and cold receipts from another logical operation", async()=>{
+ const source=intent();
+ let sameOrigin=false, response;
+ const observed=[];
+ const adapter=createPiReliableMcpAdapter({
+  callTool:async()=>response,queryOperation:async()=>response,verifyScope:async()=>true,resolveWorkspace:async()=>null,
+  verifyBootstrapOrigin:async({step,fact})=>{observed.push([step.capability,fact.workstream_id]);return sameOrigin;}
+ });
+ const step=adapter.describe(source,'begin');
+ response={reconciled:true,reconciliation_state:'completed',operation_id:'dev_operation_'+'b'.repeat(32),
+  reconciliation_key:step.idempotency_key,request_fingerprint_sha256:step.request_fingerprint_sha256,original_result:begin};
+ const duplicate=await adapter.execute(source,'begin');
+ assert.equal(duplicate.failed,true);
+ assert.equal(duplicate.error_code,'VALIDATION_EVIDENCE_REQUIRED');
+ assert.equal((await adapter.reconcile(source,'begin')).verdict,'unknown');
+ sameOrigin=true;
+ assert.equal((await adapter.execute(source,'begin')).failed,false);
+ assert.equal((await adapter.reconcile(source,'begin')).verdict,'completed');
+ assert.deepEqual(observed,Array.from({length:4},()=>['workspace.begin_workstream',wid]));
+});
