@@ -1,3 +1,5 @@
+import { checkpointWorldPreActionPreparation, bindWorldPreActionDecisionResponse } from "../../server/src/world-simulation-preaction-decision-checkpoint-service.mjs";
+import { bindPrivateRetrievalStageResponse } from "../../server/src/world-simulation-private-retrieval-replay-service.mjs";
 import assert from "node:assert/strict";
 import { rm } from "node:fs/promises";
 import path from "node:path";
@@ -103,6 +105,87 @@ try {
     },
   });
   assert.equal(first.committed, true);
+
+  // C7: execute actual canonical preparation up to each successive public
+  // speech/social stage, with private retrieval interleaved in engine order.
+  // The existing Native test below remains an independent end-to-end oracle.
+  const committedBefore = await getWorldSimulationState(sid, options);
+  const scope = { session_id: sid, committed_revision: committedBefore.revision,
+    committed_hash: committedBefore.state_hash };
+  const public_transcript = [], private_transcript = [], stages = [];
+  const checkpoint = () => checkpointWorldPreActionPreparation({
+    scope, event_id: "hear", public_transcript, private_transcript,
+  }, options);
+  let preparedCheckpoint, privateCount = 0;
+  for (let round = 0; round < 32; round++) {
+    const result = await checkpoint();
+    const now = await getWorldSimulationState(sid, options);
+    assert.equal(now.state_hash, committedBefore.state_hash);
+    assert.equal(now.revision, committedBefore.revision);
+    if (result.status === "complete") { preparedCheckpoint = result.prepared; break; }
+    if (result.status === "private_pending") {
+      assert.equal(result.request.identity.stage, "initiation");
+      assert.equal(Object.hasOwn(result.request, "character_input"), false);
+      private_transcript.push(bindPrivateRetrievalStageResponse(result.request.identity, { process_occurred: false }));
+      privateCount++;
+      continue;
+    }
+    assert.equal(result.status, "public_pending");
+    const request = result.request;
+    const packet = request.character_input;
+    assert.ok(["B", "C"].includes(packet.character));
+    assert.equal(packet.boundaries.world_truth_exposed, false);
+    assert.equal(packet.boundaries.action_selection_authority, false);
+    assert.equal(Object.hasOwn(request, "trusted_stage_input"), false);
+    for (const key of ["engine_context", "source_projection_hash", "source_action_id", "source_speaker", "world_state", "session_id"]) {
+      assert.equal(JSON.stringify(packet).includes('"' + key + '"'), false, key);
+    }
+    const view = packet.decision_view;
+    const friendly = packet.character === "B";
+    let decision;
+    if (packet.decision_kind === "listener_understanding") {
+      decision = { speech_candidate_id: view.speech_candidates[0].speech_candidate_id,
+        heard_surface: spoken, interpreted_content: statement, interpreted_interaction_function: "informing",
+        speech_content_intelligible: true, understanding_attested: true };
+    } else if (packet.decision_kind === "listener_social_interpretation") {
+      decision = { evidence_ref: view.candidates[0].evidence_ref,
+        interpretation_kind: friendly ? "affiliative" : "adverse",
+        social_meaning: friendly ? "B 覺得 A 友善" : "C 覺得 A 在挖苦" };
+    } else {
+      assert.equal(packet.decision_kind, "person_targeted_social_appraisal");
+      decision = { evidence_ref: view.candidates[0].evidence_ref, appraisal_kind: friendly ? "affiliative" : "adverse",
+        concern: "與 A 後續如何相處", expectedness: "uncertain", significance: "meaningful",
+        interpretation: friendly ? "B 覺得這次分享很友善" : "C 覺得這次分享是在挖苦" };
+    }
+    const response = { context_token: packet.context_token, preaction_decisions: [decision] };
+    assert.throws(() => bindWorldPreActionDecisionResponse(request, { ...response, context_token: "forged" }),
+      { code: "WORLD_SIMULATION_PREACTION_CHECKPOINT_MISMATCH" });
+    const refField = packet.decision_kind === "listener_understanding" ? "speech_candidate_id" : "evidence_ref";
+    assert.throws(() => bindWorldPreActionDecisionResponse(request, { ...response,
+      preaction_decisions: [{ ...decision, [refField]: "foreign" }] }), { code: "WORLD_SIMULATION_PREACTION_CHECKPOINT_MISMATCH" });
+    const bound = bindWorldPreActionDecisionResponse(request, response);
+    stages.push([packet.character, packet.decision_kind, request.identity.private_prefix_count]);
+    public_transcript.push(bound);
+  }
+  assert.ok(preparedCheckpoint, "Preparation must finish after all exact decisions.");
+  assert.ok(privateCount >= 1, "Real World preparation must exercise the private retrieval stage.");
+  for (const name of ["B", "C"]) {
+    assert.deepEqual(stages.filter(item => item[0] === name).map(item => item[1]),
+      ["listener_understanding", "listener_social_interpretation", "person_targeted_social_appraisal"]);
+  }
+  assert.equal(stages.length, 6);
+  const preparedByCharacter = Object.fromEntries(preparedCheckpoint.decision_packets.map(packet => [
+    packet.character, packet.perception.social_appraisals ?? [],
+  ]));
+  assert.deepEqual(["B", "C", "D"].map(name => preparedByCharacter[name].map(item => item.appraisal_kind)),
+    [["affiliative"], ["adverse"], []]);
+  const reordered = structuredClone(public_transcript);
+  [reordered[0], reordered[1]] = [reordered[1], reordered[0]];
+  await assert.rejects(() => checkpointWorldPreActionPreparation({
+    scope, event_id: "hear", public_transcript: reordered, private_transcript,
+  }, options), { code: "WORLD_SIMULATION_PREACTION_CHECKPOINT_MISMATCH" });
+  assert.equal((await getWorldSimulationState(sid, options)).state_hash, committedBefore.state_hash);
+  console.log("C7 ordered public social/private retrieval preparation: PASS");
 
   const saw = new Map();
   const second = await runWorldSimulationTurn({
