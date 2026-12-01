@@ -25,7 +25,7 @@ The existing public URL remains https://sdcp.tail48a1e4.ts.net/mcp and the serve
 
 The official local scripts/pi-execution.mjs CLI explicitly opts into a private --trusted-local-owner process flag. HTTP session creation never opts in. The old --authenticated-http-transport flag grants no permission. --workbench-security-config is an OS-owner-only process argument for isolated synthetic fixtures, never an MCP argument.
 
-After the first GM tool on a connection, the proxy and child both restrict that connection to the seven known TRPG tools and safe MCP initialization/list/ping methods. Writer resources, prompts and engineering calls are denied. Reconnect for a separate Writer task; real-host model/tool-selection acceptance remains open.
+After the first GM tool on a connection, the proxy and child restrict that connection to the authorized TRPG catalog and safe MCP initialization/list/ping methods. Writer resources, prompts and engineering calls are denied. Reconnect for a separate Writer task; real-host model/tool-selection acceptance remains open.
 
 Deployment is gated on TRPG OAuth tests, official MCP/tunnel candidate validation and controlled integration. Source changes alone do not secure existing live children or activate GM. Keep the existing HTTP parent and prepared-turn broker alive; shield only the related public MCP ingress before generating production secrets, then use the OAuth proxy and reconnect the existing Nexa connection. See E:\TRPG\docs\workbench-oauth.md.
 
@@ -51,3 +51,9 @@ With GM-only purpose, the HTTP parent returns the child GM catalog unchanged and
 ## Delegated scenario publication
 
 When the paired TRPG gateway provides the separate scenario-publication grant, this host exposes only the exact additional names `trpg.gm.get_scenario_import`, `trpg.gm.preview_scenario_publish`, and `trpg.gm.publish_scenario`. They stay in the same authenticated GM-only boundary. The adapter does not grant this privilege, issue an approval or change the publication plan. TRPG binds an expiring receipt to the reviewed revision, actor, campaign, and credential. Use a campaign-specific authorization before accepting the plan. An uncertain publication is verified with the status tool or retried with the exact receipt, never by silently making a new plan.
+
+## GM campaign discovery
+
+Start or resume a campaign with `trpg.gm.get_campaign_context` and empty arguments. The existing TRPG credential selects the authorized campaign. The response includes the live campaign, pinned published scenario identity, latest round state and identifiers for existing frozen-round reads. `trpg.gm.list_scenario_versions` is available only with the existing scenario publication scope and returns a bounded page of scenario metadata. Both use the GM-only tool boundary and leave round state unchanged.
+
+During rollout, load the updated Nexa allowlist before the Gateway begins advertising the two new names. The GM adapter and OAuth proxy must understand those names before exposing them to the existing Nexa connection. Finally use that ChatGPT connection with empty arguments and confirm the returned identifiers lead to the correct scenario and game state. Use isolated fixtures for write acceptance.

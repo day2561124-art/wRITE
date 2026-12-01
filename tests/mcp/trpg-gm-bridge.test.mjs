@@ -71,3 +71,16 @@ assert.equal(lifecycleBoundary.gmOnly,true);
 assert.equal(lifecycleBoundary.isToolAllowed(preview),true);
 assert.equal(lifecycleBoundary.isToolAllowed(publish),true);
 assert.equal((await lifecycleBoundary.authorize({method:'tools/call',params:{name:'dev_mcp_reload'}})).code,'GM_CONNECTION_TOOL_DENIED');
+
+const discoveryNames=['trpg.gm.get_campaign_context','trpg.gm.list_scenario_versions'];
+const discovery=await loadTRPGGMBridge({load:provider(discoveryNames.map(name=>tool(name))),disabled:false,onDisabled:()=>{}});
+assert.deepEqual(discovery.tools.map(tool=>tool.name),discoveryNames);
+const discoveryBoundary=createWorkbenchTransportBoundary({ipc:false});
+assert.equal((await discoveryBoundary.authorize({method:'tools/call',params:{name:discoveryNames[0],arguments:{}}})).ok,true);
+assert.equal(discoveryBoundary.gmOnly,true);
+assert.equal(discoveryBoundary.isToolAllowed(discoveryNames[1]),true);
+assert.equal(discoveryBoundary.isToolAllowed('dev_mcp_reload'),false);
+for(const tool of discovery.tools){
+ assert.equal(trpgPublicToolDefinition(tool).annotations.readOnlyHint,true);
+ assert.deepEqual(JSON.parse((await discovery.callTool(tool.name,{})).content[0].text),{});
+}
