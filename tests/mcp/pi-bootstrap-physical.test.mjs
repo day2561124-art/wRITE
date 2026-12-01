@@ -45,3 +45,36 @@ test('missing/conflicting/stale/terminal physical evidence stays ambiguous and m
  await assert.rejects(f.service.update({workstream_id:r.workstream_id,expected_revision:3,state:'active'}),/Terminal/);
  const raw=JSON.parse(await readFile(f.registryPath,'utf8'));raw.checksum_sha256='f'.repeat(64);await writeFile(f.registryPath,JSON.stringify(raw));await assert.rejects(f.service.inspectPiLifecycleEffect(start),/checksum|corrupt|registry/i);
 });
+
+test("a scoped policy digest survives real workspace creation and cannot be grafted onto another workstream", async t => {
+ const f = await fixture(t);
+ const bootstrapBinding = { operation_id: "pi_operation_" + "a".repeat(32), policy_sha256: "a".repeat(64) };
+ const standingPolicyDigest = bootstrapBinding.policy_sha256;
+ const args = { label: "R16 protected policy fixture" };
+ const start = request("dev_workspace_begin_workstream", args, "physical-policy-fixture");
+ const input = { ...args, bootstrap_id: start.reconciliation_key, request_fingerprint_sha256: start.request_fingerprint_sha256 };
+ await assert.rejects(f.service.begin({ label: "forged", metadata: { pi_bootstrap_policy_sha256: standingPolicyDigest } }),
+   /RESERVED_PI_LIFECYCLE_IDENTITY/);
+ const workstream = await f.service.beginBootstrap(input, { bootstrapBinding });
+ await assert.rejects(f.service.beginBootstrap(input), { code: "PI_BOOTSTRAP_KEY_CONFLICT" });
+ const isolationArgs = { workstream_id: workstream.workstream_id, expected_workstream_revision: 1 };
+ const isolation = { ...request("dev_workspace_create_isolated", isolationArgs, "physical-policy-isolation"),
+   workspace_id: workstream.workspace_id, workstream_id: workstream.workstream_id };
+ const isolate = binding => runPiManagedMcpCall(
+   () => runWithMcpOperationReconciliationContext(isolation, () => f.service.createIsolated(isolationArgs)),
+   async () => true, binding);
+ await assert.rejects(isolate(undefined), { code: "PERMISSION_DENIED" });
+ await assert.rejects(isolate({ ...bootstrapBinding, operation_id: "pi_operation_" + "b".repeat(32) }),
+   { code: "PERMISSION_DENIED" });
+ assert.equal((await f.service.get({ workstream_id: workstream.workstream_id })).mode, "shared");
+ const isolated = await isolate(bootstrapBinding);
+ const cold = f.create();
+ assert.equal((await cold.resolveExecutionContext({ workspace_id: isolated.workspace_id }, { mutation: true })).bootstrap_policy_sha256,
+   standingPolicyDigest);
+ await assert.rejects(cold.update({ workstream_id: workstream.workstream_id, expected_revision: 2,
+   metadata: { pi_bootstrap_policy_sha256: "b".repeat(64) } }), /IMMUTABLE_PI_LIFECYCLE_IDENTITY/);
+ const legacy = await cold.begin({ label: "legacy" });
+ await assert.rejects(cold.update({ workstream_id: legacy.workstream_id, expected_revision: 1,
+   metadata: { pi_bootstrap_policy_sha256: standingPolicyDigest } }), /RESERVED_PI_LIFECYCLE_IDENTITY/);
+ assert.equal((await cold.beginBootstrap(input, { bootstrapBinding })).workstream_id, workstream.workstream_id);
+});

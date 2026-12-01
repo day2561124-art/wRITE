@@ -7,7 +7,9 @@ import {
   open,
   readFile,
   readlink,
+  realpath,
   readdir,
+  stat,
   rmdir,
   rename,
   unlink,
@@ -26,7 +28,8 @@ import {
   dev_workspace_get_workstream,
 } from "./mcp-development-workstream-tools.mjs";
 import { controlledProcessEnvironment } from "./process-control.mjs";
-import { projectPaths, projectRoot } from "./project-paths.mjs";
+import { projectPaths, projectRoot, releaseRoot } from "./project-paths.mjs";
+import { loadProductionIndependentConsumerGate } from "./mcp-independent-verification-consumer-binding.mjs";
 import {
   DEV_OPERATION_ID_PATTERN_SOURCE,
   beginDevJournalOperation,
@@ -37,6 +40,11 @@ import {
   recoverDevJournalOperation,
   verifyDevJournal,
 } from "./mcp-development-journal-tools.mjs";
+
+import {
+  INDEPENDENT_INTEGRATION_EVIDENCE, requireIndependentValidationProof,
+  buildIndependentValidationReport, requireIndependentApplyEvidence,
+} from "./mcp-independent-verification-adoption.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -333,6 +341,46 @@ function relativeIntegrationPath(candidateId, integrationRoot, repositoryRoot) {
   return path.relative(repositoryRoot, path.join(integrationRoot, candidateId)).replaceAll(path.sep, "/");
 }
 
+// Git for Windows can report the expanded or differently cased spelling
+// of a temporary directory. Match only the exact generated candidate leaf
+// under the same physical parent; never accept a basename or case fold alone.
+async function findIntegrationWorktree(gitRunner, repoRoot, expectedPath) {
+  const { stdout } = await gitRunner(["worktree", "list", "--porcelain", "-z"], { cwd: repoRoot });
+  if (typeof stdout !== "string" || !stdout.endsWith("\0\0"))
+    throw new Error("INTEGRATION_WORKTREE_REGISTRATION_INVALID");
+  const matches = [];
+  const expected = path.normalize(expectedPath);
+  let expectedParent;
+  for (const block of stdout.slice(0, -2).split("\0\0")) {
+    const lines = block.split("\0");
+    if (!lines[0]?.startsWith("worktree "))
+      throw new Error("INTEGRATION_WORKTREE_REGISTRATION_INVALID");
+    const registered = lines[0].slice("worktree ".length);
+    if (!path.isAbsolute(registered))
+      throw new Error("INTEGRATION_WORKTREE_REGISTRATION_INVALID");
+    if (path.normalize(registered) === expected) { matches.push(lines); continue; }
+    if (process.platform !== "win32" || path.basename(registered) !== path.basename(expected)) continue;
+    // Both parent paths must identify the same directory. The exact leaf
+    // and detached HEAD / lock / dirtiness gates still apply before cleanup.
+    expectedParent ??= await realpath(path.dirname(expected)).catch(error => {
+      if (error?.code === "ENOENT") return null;
+      throw error;
+    });
+    if (!expectedParent) continue;
+    const actualParent = await realpath(path.dirname(registered)).catch(error => {
+      if (error?.code === "ENOENT") return null;
+      throw error;
+    });
+    if (!actualParent) continue;
+    if (actualParent === expectedParent) { matches.push(lines); continue; }
+    const [a, b] = await Promise.all([stat(actualParent, { bigint: true }), stat(expectedParent, { bigint: true })]);
+    if (a.isDirectory() && b.isDirectory() && a.ino !== 0n && a.dev === b.dev && a.ino === b.ino)
+      matches.push(lines);
+  }
+  if (matches.length > 1) throw new Error("INTEGRATION_WORKTREE_REGISTRATION_AMBIGUOUS");
+  return matches[0] ?? null;
+}
+
 async function defaultGitRunner(args, {
   cwd = projectRoot,
   timeout = 60_000,
@@ -537,6 +585,7 @@ export function createDevIntegrationService({
   workstreamReader = dev_workspace_get_workstream,
   workspaceReader = dev_workspace_get_workspace,
   validationRunner = productionValidationRunner,
+  independentEvidenceGate,
   clock = () => new Date(),
   candidateIdGenerator = generateCandidateId,
   journal = { begin: beginDevJournalOperation, complete: completeDevJournalOperation,
@@ -545,6 +594,8 @@ export function createDevIntegrationService({
   testLockPath = path.join(repositoryRoot, "tests", ".tmp", "dev-run-tests.lock"),
   dependencyRoot = repositoryRoot,
 } = {}) {
+  if (independentEvidenceGate !== undefined && (typeof independentEvidenceGate?.reviewForValidation !== "function"
+    || typeof independentEvidenceGate?.reviewForApply !== "function")) throw new Error("INDEPENDENT_EVIDENCE_HOST_UNBOUND");
   const repoRoot = path.resolve(repositoryRoot);
   const registryFile = path.resolve(registryPath);
   const registryLock = path.resolve(registryLockPath);
@@ -935,6 +986,43 @@ export function createDevIntegrationService({
     return { fresh: reasons.length === 0, reasons, current_main: currentMain, current_source: currentSource };
   }
 
+  // Host-only read: derive required suites from the actual immutable Git
+  // delta and current registry. This does not materialize a worktree, run
+  // candidate code, mark ready, or expand the MCP capability catalogue.
+  async function getIndependentVerificationContext(input = {}) {
+    assertObject(input, "independent verification context input", new Set([
+      "integration_candidate_id", "expected_revision",
+    ]));
+    const id = assertCandidateId(input.integration_candidate_id);
+    if (!Number.isSafeInteger(input.expected_revision) || input.expected_revision < 1) {
+      throw Object.assign(new Error("INDEPENDENT_VERIFICATION_REVISION_REQUIRED"), { code: "INDEPENDENT_VERIFICATION_REVISION_REQUIRED" });
+    }
+    const check = async () => {
+      const record = await getCandidate({ integration_candidate_id: id });
+      if (record.revision !== input.expected_revision || record.state !== "preflight_passed"
+        || record.integration_workspace.state !== "not_materialized"
+        || record.integration_workspace.cleanup_pending !== false || record.validation_report !== null
+        || !(await candidateFreshness(record)).fresh) {
+        throw Object.assign(new Error("INDEPENDENT_VERIFICATION_CANDIDATE_STALE"), { code: "INDEPENDENT_VERIFICATION_CANDIDATE_STALE" });
+      }
+      return record;
+    };
+    const candidate = await check();
+    const plan = await selectCandidateVerificationPlan(repoRoot, candidate, gitRunner);
+    const checked = await check();
+    const keys = ["integration_candidate_id", "revision", "workspace_id", "workstream_id",
+      "integration_commit", "source_head", "target_head"];
+    if (keys.some(key => candidate[key] !== checked[key])) {
+      throw Object.assign(new Error("INDEPENDENT_VERIFICATION_CANDIDATE_STALE"), { code: "INDEPENDENT_VERIFICATION_CANDIDATE_STALE" });
+    }
+    return {
+      candidate: Object.fromEntries(keys.map(key => [key, checked[key]])),
+      plan: structuredClone(plan),
+      observation_only: true,
+      execution_authorized: false,
+    };
+  }
+
   async function ensureIntegrationRoot() {
     const parentInfo = await lstat(path.dirname(integrationRoot));
     if (parentInfo.isSymbolicLink()) throw new Error("Integration worktree parent cannot be a symbolic link.");
@@ -1005,6 +1093,17 @@ export function createDevIntegrationService({
       });
     }
 
+    const independent = independentEvidenceGate === undefined ? null : await (async () => {
+      if (input.expected_revision !== candidate.revision) throw new Error("INDEPENDENT_VERIFICATION_REVISION_REQUIRED");
+      const context = await getIndependentVerificationContext(input);
+      const proof = requireIndependentValidationProof(
+        await independentEvidenceGate.reviewForValidation(structuredClone(candidate), context.plan),
+        candidate, context.plan, clock().getTime());
+      const checked = await getIndependentVerificationContext(input);
+      if (JSON.stringify(context) !== JSON.stringify(checked)) throw new Error("INDEPENDENT_VERIFICATION_CANDIDATE_STALE");
+      return { plan: context.plan, proof, revision: candidate.revision };
+    })();
+
     const journalOperation = await journal.begin({
       operation_type: "integration_validation",
       tool_name: "dev_workspace_validate_integration",
@@ -1020,6 +1119,8 @@ export function createDevIntegrationService({
         target_head: candidate.target_head,
         integration_commit: candidate.integration_commit,
         strategy: candidate.strategy,
+        ...(independent ? { evidence_source: INDEPENDENT_INTEGRATION_EVIDENCE,
+          ...independent.proof.evidence_reference } : {}),
       },
     });
 
@@ -1056,6 +1157,60 @@ export function createDevIntegrationService({
     };
 
     candidate = await updateCandidate(candidateId, candidate.revision, (record) => transitionCandidate(record, "testing"));
+    if (independent) {
+      // No local suite is executed on this route. The materialized exact
+      // candidate is checked and cleaned using the original Git safety path.
+      const afterHead = normalizeSha((await gitRunner(["rev-parse", "--verify", "HEAD"], { cwd: integrationPath })).stdout, "independent integration HEAD");
+      const afterStatus = parseStatus((await gitRunner(["status", "--porcelain=v1", "--untracked-files=all"], { cwd: integrationPath })).stdout);
+      const clean = afterHead === candidate.integration_commit && !afterStatus.dirty;
+      const currentFreshness = await candidateFreshness(candidate);
+      const cleanup = await cleanupIntegrationWorktree(integrationPath);
+      const completedAt = clock().toISOString();
+      let report;
+      try {
+        report = buildIndependentValidationReport({ candidate, plan: independent.plan, proof: independent.proof,
+          originalRevision: independent.revision, operationId: journalOperation.operation_id, diffCheck,
+          postTestWorktreeClean: clean, cleanupCompleted: cleanup.cleaned,
+          freshnessVerified: currentFreshness.fresh && (await candidateFreshness(candidate)).fresh, completedAt });
+      } catch {
+        // Cleanup has already run. Preserve the actual failed gate and
+        // cleanup facts rather than leaving a misleading ready candidate.
+        report = { status: "failed", evidence_source: INDEPENDENT_INTEGRATION_EVIDENCE,
+          integration_commit: candidate.integration_commit, source_head: candidate.source_head, target_head: candidate.target_head,
+          evidence_reference: independent.proof.evidence_reference, independent_validation_operation_id: journalOperation.operation_id,
+          suites: [], execution_ok: false, passed: false, timed_out: false, completed_at: completedAt };
+      }
+      candidate = await updateCandidate(candidateId, candidate.revision, record => {
+        transitionCandidate(record, report.passed ? "validated" : "failed");
+        record.validation_report = report;
+        record.validated_at = report.passed ? completedAt : null;
+        record.integration_workspace.state = cleanup.cleaned ? "removed" : "cleanup_pending";
+        record.integration_workspace.cleanup_pending = !cleanup.cleaned;
+        record.integration_workspace.last_error = cleanup.error;
+        if (!report.passed) record.failure_reason = { code: "INDEPENDENT_VALIDATION_FAILED" };
+      });
+      try {
+        await journal.complete(journalOperation.operation_id, { links: [
+          { relation: "used", commit: candidate.source_head },
+          { relation: "used", commit: candidate.integration_commit },
+          { relation: "related_to", integration_candidate_id: candidateId },
+        ], result: {
+          integration_candidate_id: candidateId, integration_commit: candidate.integration_commit,
+          source_head: candidate.source_head, target_head: candidate.target_head,
+          evidence_source: INDEPENDENT_INTEGRATION_EVIDENCE, ...independent.proof.evidence_reference,
+          passed: report.passed, execution_ok: report.execution_ok, timed_out: false,
+          cleanup_completed: cleanup.cleaned, verification_manifest_sha256: report.verification_manifest_sha256,
+          verification_manifest_gate_result: report.passed ? "passed" : "failed",
+        } });
+      } catch (error) {
+        await journal.markDegraded("Independent integration validation terminal append failed", journalOperation.operation_id);
+        throw Object.assign(new Error("Independent integration validation terminal append failed"), { code: "JOURNAL_TERMINAL_APPEND_FAILED" });
+      }
+      // Publication of ready follows durable terminal, never precedes it.
+      if (report.passed) candidate = await updateCandidate(candidateId, candidate.revision,
+        record => transitionCandidate(record, "ready"));
+      return candidate;
+    }
     let suites;
     let verificationPlan;
     let diagnosticRetries = [];
@@ -1201,6 +1356,119 @@ export function createDevIntegrationService({
     }
   }
 
+  // Recover the independent route's missing-publication window without
+  // replaying verification or inferring a successful gate. An old positive
+  // inner terminal is historical evidence, not permission to publish ready.
+  // A successor must obtain its own exact signed receipt.
+  async function recoverIndependentValidation(candidate, start, boundary, events) {
+    const id = candidate.integration_candidate_id;
+    const report = candidate.validation_report;
+    const priorFailure = candidate.state === "failed"
+      && candidate.failure_reason?.code === "INDEPENDENT_VALIDATION_INTERRUPTED"
+      && candidate.failure_reason.operation_id === start.operation_id
+      && candidate.failure_reason.start_hash === start.event_hash;
+    const ref = start.result;
+    if (!Number.isSafeInteger(ref.candidate_revision) || ref.candidate_revision < 1
+      || ref.candidate_revision > candidate.revision
+      || !/^[a-f0-9]{64}$/u.test(ref.receipt_sha256 ?? "")
+      || !/^[a-f0-9]{64}$/u.test(ref.policy_sha256 ?? "")
+      || (!priorFailure && !["preflight_passed", "materialized", "testing", "validated", "failed"].includes(candidate.state))
+      || (candidate.state === "failed" && !priorFailure && candidate.failure_reason?.code !== "INDEPENDENT_VALIDATION_FAILED"))
+      throw new Error("INDEPENDENT_RECOVERY_STATE_MISMATCH");
+    if (report && (report.evidence_source !== INDEPENDENT_INTEGRATION_EVIDENCE
+      || report.independent_validation_operation_id !== start.operation_id
+      || report.evidence_reference?.candidate_revision !== ref.candidate_revision
+      || report.evidence_reference?.receipt_sha256 !== ref.receipt_sha256
+      || report.evidence_reference?.policy_sha256 !== ref.policy_sha256
+      || report.integration_commit !== candidate.integration_commit
+      || report.source_head !== candidate.source_head || report.target_head !== candidate.target_head))
+      throw new Error("INDEPENDENT_RECOVERY_REPORT_MISMATCH");
+    if ((candidate.state === "validated" || priorFailure || candidate.state === "failed") && !report)
+      throw new Error("INDEPENDENT_RECOVERY_REPORT_MISSING");
+    if (candidate.state === "preflight_passed" && candidate.revision !== ref.candidate_revision)
+      throw new Error("INDEPENDENT_RECOVERY_REVISION_MISMATCH");
+    const starts = [start, ...(boundary ? [boundary] : [])];
+    const ids = new Set(starts.map(e => e.operation_id));
+    if (events.some(e => e.stage === "operation_started" && ids.has(e.parent_operation_id)
+      && !ids.has(e.operation_id))) throw new Error("INDEPENDENT_RECOVERY_UNEXPECTED_CHILD");
+    for (const e of starts) {
+      if (e.diagnostic?.hostname !== os.hostname() || !Number.isInteger(e.diagnostic.owner_pid)
+        || e.diagnostic.owner_pid !== start.diagnostic.owner_pid || isProcessRunning(e.diagnostic.owner_pid))
+        throw new Error("VALIDATION_RECOVERY_OWNER_ACTIVE_OR_UNKNOWN");
+      const terminal = events.find(t => t.operation_id === e.operation_id && t.stage !== "operation_started");
+      if (!terminal) continue;
+      if (terminal.stage === "operation_recovered" && priorFailure
+        && terminal.reconciles_event_id === e.journal_event_id && terminal.result?.passed === false
+        && terminal.result?.recovery_candidate_id === id && terminal.result?.recovery_start_hash === start.event_hash
+        && terminal.result?.independent_interruption === true) continue;
+      if (e.operation_id === start.operation_id && terminal.stage === "operation_completed" && report
+        && terminal.result?.evidence_source === INDEPENDENT_INTEGRATION_EVIDENCE
+        && terminal.result.integration_candidate_id === id && terminal.result.integration_commit === candidate.integration_commit
+        && terminal.result.source_head === candidate.source_head && terminal.result.target_head === candidate.target_head
+        && terminal.result.candidate_revision === ref.candidate_revision
+        && terminal.result.receipt_sha256 === ref.receipt_sha256 && terminal.result.policy_sha256 === ref.policy_sha256
+        && terminal.result.verification_manifest_sha256 === (priorFailure
+          ? report.prior_validation_report?.verification_manifest_sha256 : report.verification_manifest_sha256)
+        && terminal.result.cleanup_completed === true) continue;
+      throw new Error("INDEPENDENT_RECOVERY_TERMINAL_CONFLICT");
+    }
+    const integrationPath = path.join(integrationRoot, id);
+    if (candidate.integration_workspace.relative_path !== relativeIntegrationPath(id, integrationRoot, repoRoot))
+      throw new Error("VALIDATION_RECOVERY_WORKTREE_MAPPING_MISMATCH");
+    const info = await lstat(integrationPath).catch(error => {
+      if (error?.code === "ENOENT") return null;
+      throw error;
+    });
+    const block = await findIntegrationWorktree(gitRunner, repoRoot, integrationPath);
+    if (info) {
+      // No force or arbitrary removal: only our registered, detached, clean
+      // worktree with the exact HEAD and ownership lock may be cleaned.
+      if (!info.isDirectory() || info.isSymbolicLink() || !block
+        || candidate.integration_workspace.state === "removed"
+        || !["materialized", "testing", "failed"].includes(candidate.state))
+        throw new Error("INDEPENDENT_RECOVERY_WORKTREE_OWNERSHIP_MISMATCH");
+      const lines = block;
+      if (!lines.includes(`HEAD ${candidate.integration_commit}`) || !lines.includes("detached")
+        || !lines.includes(`locked Writer Workbench integration ${id}`))
+        throw new Error("INDEPENDENT_RECOVERY_WORKTREE_OWNERSHIP_MISMATCH");
+      if (parseStatus((await gitRunner(["status", "--porcelain=v1", "--untracked-files=all"], { cwd: integrationPath })).stdout).dirty)
+        throw new Error("VALIDATION_RECOVERY_DIRTY_WORKTREE");
+      const cleanup = await cleanupIntegrationWorktree(integrationPath);
+      if (!cleanup.cleaned) throw new Error("INDEPENDENT_RECOVERY_CLEANUP_PENDING");
+      const after = await lstat(integrationPath).catch(error => {
+        if (error?.code === "ENOENT") return null;
+        throw error;
+      });
+      const registration = await findIntegrationWorktree(gitRunner, repoRoot, integrationPath);
+      if (after || registration)
+        throw new Error("INDEPENDENT_RECOVERY_CLEANUP_PENDING");
+    } else if (block) throw new Error("INDEPENDENT_RECOVERY_WORKTREE_REGISTERED");
+    if (!priorFailure) candidate = await updateCandidate(id, candidate.revision, record => {
+      if (record.state !== "failed") transitionCandidate(record, "failed");
+      record.failure_reason = { code: "INDEPENDENT_VALIDATION_INTERRUPTED", operation_id: start.operation_id,
+        start_hash: start.event_hash };
+      record.validation_report = { status: "interrupted", passed: false, execution_ok: false, timed_out: false,
+        evidence_source: INDEPENDENT_INTEGRATION_EVIDENCE, independent_validation_operation_id: start.operation_id,
+        integration_commit: record.integration_commit, source_head: record.source_head, target_head: record.target_head,
+        evidence_reference: { candidate_revision: ref.candidate_revision, receipt_sha256: ref.receipt_sha256,
+          policy_sha256: ref.policy_sha256 },
+        prior_validation_report: report, suites: [], completed_at: clock().toISOString() };
+      record.validated_at = null;
+      record.integration_workspace.state = "removed";
+      record.integration_workspace.cleanup_pending = false;
+      record.integration_workspace.last_error = null;
+    });
+    for (const e of starts.sort((a, b) => b.sequence - a.sequence)) {
+      if (events.some(t => t.operation_id === e.operation_id && t.stage !== "operation_started")) continue;
+      await journal.recover(e.operation_id, { reconciles_event_id: e.journal_event_id,
+        result: { outcome: "intended_effect_observed", passed: false, interrupted: true,
+          independent_interruption: true, reconciliation_required: false, recovery_candidate_id: id,
+          recovery_start_hash: start.event_hash, cleanup_completed: true } });
+    }
+    await journal.verify();
+    return candidate;
+  }
+
   // Host maintenance only: never dispatch tests, infer a PASS, or touch a Pi
   // operation. Exact candidate CAS and immutable Journal start hash are fences.
   // A retry uses ordinary preflight to create a successor; failed history stays.
@@ -1229,8 +1497,6 @@ export function createDevIntegrationService({
         && candidate.validation_report.passed === false
         && candidate.integration_workspace.state === "removed"
         && candidate.integration_workspace.cleanup_pending === false;
-      if ((!recovering && !finalizingFailed && !["materialized", "testing"].includes(candidate.state))
-        || (!recovering && !finalizingFailed && candidate.validation_report !== null)) throw new Error("VALIDATION_RECOVERY_STATE_MISMATCH");
       const verification = await journal.verify();
       const events = verification.events;
       const start = events.find(e => e.operation_id === input.operation_id && e.stage === "operation_started");
@@ -1247,6 +1513,12 @@ export function createDevIntegrationService({
         || boundary.diagnostic?.owner_pid !== start.diagnostic?.owner_pid)) {
         throw new Error("VALIDATION_RECOVERY_BOUNDARY_MISMATCH");
       }
+      if (start.result.evidence_source === INDEPENDENT_INTEGRATION_EVIDENCE) {
+        // No test-runner lease or local test evidence belongs to this route.
+        return await recoverIndependentValidation(candidate, start, boundary, events);
+      }
+      if ((!recovering && !finalizingFailed && !["materialized", "testing"].includes(candidate.state))
+        || (!recovering && !finalizingFailed && candidate.validation_report !== null)) throw new Error("VALIDATION_RECOVERY_STATE_MISMATCH");
       const ids = new Set([start.operation_id, ...(boundary ? [boundary.operation_id] : [])]);
       for (const e of events.filter(e => e.stage === "operation_started"
         && (e.parent_operation_id === start.operation_id || (boundary && e.parent_operation_id === boundary.operation_id)))) {
@@ -1334,17 +1606,16 @@ export function createDevIntegrationService({
       let unregisteredResidue = false;
       if (finalizingFailed && exists) throw new Error("VALIDATION_RECOVERY_COMPLETED_WORKTREE_PRESENT");
       if (finalizingFailed) {
-        const list = (await gitRunner(["worktree", "list", "--porcelain"], { cwd: repoRoot })).stdout;
-        if (list.split(/\r?\n/u).includes(`worktree ${integrationPath.replaceAll("\\", "/")}`)) {
+        const registration = await findIntegrationWorktree(gitRunner, repoRoot, integrationPath);
+        if (registration) {
           throw new Error("VALIDATION_RECOVERY_COMPLETED_WORKTREE_REGISTERED");
         }
       }
       if (exists) {
-        const list = (await gitRunner(["worktree", "list", "--porcelain"], { cwd: repoRoot })).stdout;
-        const block = list.split(/\r?\n\r?\n/u).find(b => b.split(/\r?\n/u)[0] === `worktree ${integrationPath.replaceAll("\\", "/")}`);
+        const block = await findIntegrationWorktree(gitRunner, repoRoot, integrationPath);
         unregisteredResidue = !block && recovering;
         if (!unregisteredResidue) {
-        const lines = block?.split(/\r?\n/u) ?? [];
+        const lines = block ?? [];
         const lockLine = lines.find(line => line.startsWith("locked"));
         if (!lines.includes(`HEAD ${candidate.integration_commit}`) || !lines.includes("detached")
           || (lockLine !== `locked Writer Workbench integration ${candidateId}` && !(recovering && !lockLine))) {
@@ -1477,6 +1748,10 @@ export function createDevIntegrationService({
     }
     try {
       candidate = await getCandidate({ integration_candidate_id: candidateId });
+      if (candidate.validation_report?.evidence_source === INDEPENDENT_INTEGRATION_EVIDENCE) {
+        if (input.expected_revision !== candidate.revision || !independentEvidenceGate)
+          throw new Error("INDEPENDENT_APPLY_EVIDENCE_REQUIRED");
+      }
       const freshness = await runIntegrationStage("candidate_freshness", () => candidateFreshness(candidate));
       if (!freshness.fresh) {
         return updateCandidate(candidateId, candidate.revision, (record) => {
@@ -1484,6 +1759,19 @@ export function createDevIntegrationService({
           record.stale_reason = { code: "APPLY_INPUT_STALE", reasons: freshness.reasons };
         });
       }
+      let independentApply = null;
+      if (candidate.validation_report?.evidence_source === INDEPENDENT_INTEGRATION_EVIDENCE) {
+        const plan = await selectCandidateVerificationPlan(repoRoot, candidate, gitRunner);
+        const proof = await independentEvidenceGate.reviewForApply(structuredClone(candidate), plan,
+          structuredClone(candidate.validation_report.evidence_reference));
+        const verifiedJournal = await journal.verify();
+        requireIndependentApplyEvidence({ candidate, plan, proof, events: verifiedJournal.events, nowMs: clock().getTime() });
+        const checked = await getCandidate({ integration_candidate_id: candidateId });
+        if (checked.revision !== candidate.revision || !(await candidateFreshness(checked)).fresh)
+          throw new Error("INDEPENDENT_VERIFICATION_CANDIDATE_STALE");
+        independentApply = proof;
+      }
+
       const safety = await runIntegrationStage("main_safety_status", () => mainSafetyStatus());
       if (safety.branch !== DEV_INTEGRATION_TARGET_BRANCH) throw new Error("Shared repository must have main checked out before integration.");
       if (safety.staged.length > 0) {
@@ -1527,6 +1815,10 @@ export function createDevIntegrationService({
           transitionCandidate(record, "failed");
           record.failure_reason = { code: "MAIN_WORKTREE_OVERLAY_CONFLICT_AFTER_LOCK" };
         });
+      }
+
+      if (independentApply && clock().getTime() >= independentApply.expires_at_ms) {
+        throw new Error("INDEPENDENT_APPLY_EVIDENCE_EXPIRED");
       }
 
       const journalOperation = await beginDevJournalOperation({
@@ -1674,6 +1966,7 @@ export function createDevIntegrationService({
     preflight,
     getCandidate,
     listCandidates,
+    getIndependentVerificationContext,
     validateIntegration,
     recoverInterruptedValidation,
     integrate,
@@ -1682,7 +1975,9 @@ export function createDevIntegrationService({
   };
 }
 
-const defaultService = createDevIntegrationService();
+const defaultService = createDevIntegrationService({
+  independentEvidenceGate: loadProductionIndependentConsumerGate({ releaseRoot }),
+});
 
 export const dev_workspace_integration_preflight = defaultService.preflight;
 export const dev_workspace_get_integration_candidate = defaultService.getCandidate;

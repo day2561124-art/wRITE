@@ -11,6 +11,12 @@ const workstreamPattern = /^dev_workstream_[0-9]{8}-[0-9]{6}_[a-f0-9]{12}$/u;
 const maxBytes = 64 * 1024;
 const maxPolicies = 128;
 const maxDuration = 30 * 86400000;
+// Explicit null is an operator-reviewed, revocable policy without a time limit.
+// Omitted or malformed expiry is still invalid; existing finite records are unchanged.
+const validExpiry = (expiry, issuedAt) => expiry === null || (Number.isSafeInteger(expiry)
+  && expiry > issuedAt && expiry - issuedAt <= maxDuration);
+const timeValid = (record, now) => Number.isSafeInteger(now) && now >= record.issued_at_ms
+  && (record.plan.expires_at_ms === null || now < record.plan.expires_at_ms);
 // Runtime allowlist is deliberately independent of the review inventory.
 // A change to the review-only classification cannot grant new authority.
 const ordinaryCapabilities = new Set([
@@ -24,30 +30,35 @@ const principalValid = value => typeof value === "string" && value.trim().length
   && value.length <= 512 && !value.includes("\u0000");
 const fail = (code = "PERMISSION_DENIED") => { throw Object.assign(new Error(code), { code }); };
 const scopeKey = value => JSON.stringify([value.workspace_id, value.workstream_id]);
+const projectPolicy = plan => plan.schema_version === 2;
+const approvedName = /^pi_standing_[a-f0-9]{32}\.approved\.json$/u;
 function validScope(scope) {
   return exact(scope, ["workspace_id", "workstream_id"])
     && typeof scope.workspace_id === "string" && workspacePattern.test(scope.workspace_id)
     && typeof scope.workstream_id === "string" && workstreamPattern.test(scope.workstream_id);
 }
 function validPlan(plan) {
-  return exact(plan, ["schema_version", "project_id", "principal", "scopes", "capabilities", "expires_at_ms"])
-    && plan.schema_version === 1 && plan.project_id === "writer_workbench" && principalValid(plan.principal)
+  const common = ["schema_version", "project_id", "principal", "capabilities", "expires_at_ms"];
+  const validScopes = plan?.schema_version === 1 && exact(plan, [...common, "scopes"])
     && Array.isArray(plan.scopes) && plan.scopes.length > 0 && plan.scopes.length <= 64
-    && plan.scopes.every(validScope) && new Set(plan.scopes.map(scopeKey)).size === plan.scopes.length
+    && plan.scopes.every(validScope) && new Set(plan.scopes.map(scopeKey)).size === plan.scopes.length;
+  const validProject = plan?.schema_version === 2 && exact(plan, [...common, "scope"])
+    && plan.scope === "project_bootstrap";
+  return (validScopes || validProject)
+    && plan.project_id === "writer_workbench" && principalValid(plan.principal)
     && Array.isArray(plan.capabilities) && plan.capabilities.length > 0 && plan.capabilities.length <= 9
     && new Set(plan.capabilities).size === plan.capabilities.length
     && plan.capabilities.every(capability => typeof capability === "string"
       && ordinaryCapabilities.has(capability)
       && reviewEngineeringCapability(capability) === "standing_scope_candidate")
-    && Number.isSafeInteger(plan.expires_at_ms);
+    && (plan.expires_at_ms === null || Number.isSafeInteger(plan.expires_at_ms));
 }
 function validRecord(record) {
   if (!exact(record, ["kind", "policy_id", "issued_at_ms", "plan", "plan_sha256"])
     || record.kind !== "operator_approved_engineering_v1"
     || typeof record.policy_id !== "string" || !idPattern.test(record.policy_id)
     || !Number.isSafeInteger(record.issued_at_ms) || record.issued_at_ms < 0
-    || !validPlan(record.plan) || record.plan.expires_at_ms <= record.issued_at_ms
-    || record.plan.expires_at_ms - record.issued_at_ms > maxDuration
+    || !validPlan(record.plan) || !validExpiry(record.plan.expires_at_ms, record.issued_at_ms)
     || record.plan_sha256 !== hashExecutionInput(record.plan)) return false;
   return true;
 }
@@ -66,6 +77,30 @@ function fileName(dir, id, kind) {
   if (typeof id !== "string" || !idPattern.test(id)) fail();
   return path.join(dir, id + "." + kind + ".json");
 }
+async function approvedFiles(dir, overflowCode) {
+  const files = (await readdir(dir)).filter(name => approvedName.test(name));
+  if (files.length > maxPolicies) fail(overflowCode);
+  return files;
+}
+const approvedId = name => name.slice(0, -".approved.json".length);
+
+function policyProof(record) {
+  return {
+    policy_id: record.policy_id, policy_sha256: hashExecutionInput(record), principal: record.plan.principal,
+  };
+}
+function hasExactScope(plan, context) {
+  return plan.scopes.some(scope => scopeKey(scope) === scopeKey(context));
+}
+function hasBootstrapPolicy(record, workspace) {
+  return workspace.bootstrap_policy_sha256 === hashExecutionInput(record);
+}
+function overlappingPolicy(record, plan, workspaceContexts) {
+  if (projectPolicy(plan)) return projectPolicy(record.plan);
+  if (projectPolicy(record.plan)) return workspaceContexts.some(actual => hasBootstrapPolicy(record, actual));
+  return plan.scopes.some(scope => hasExactScope(record.plan, scope));
+}
+
 async function revoked(dir, id) {
   try { await lstat(fileName(dir, id, "revocation")); return true; }
   catch (error) { if (error.code === "ENOENT") return false; throw error; }
@@ -111,22 +146,22 @@ async function publish(file, record) {
 // Only the separate operator publisher below creates approved records.
 export function createPiStandingAuthorizationReader({ root, resolveWorkspace, clock = Date.now } = {}) {
   if (typeof resolveWorkspace !== "function" || typeof clock !== "function") fail();
-  async function check(dir, record, intent) {
+  async function check(dir, record, intent, observedWorkspace) {
     const now = clock();
     const proof = intent.standing_authorization;
     if (!proof || intent.bootstrap || intent.task_authorization_id !== undefined
       || record.policy_id !== proof.policy_id || hashExecutionInput(record) !== proof.policy_sha256
       || record.plan.principal !== proof.principal || intent.context?.project_id !== record.plan.project_id
-      || !Number.isSafeInteger(now) || now < record.issued_at_ms || now >= record.plan.expires_at_ms
+      || !timeValid(record, now)
       || !Array.isArray(intent.requested_actions) || intent.requested_actions.length === 0
       || intent.requested_actions.some(action => !record.plan.capabilities.includes(action.capability)
         || action.on_failure !== undefined)) fail();
-    const scope = record.plan.scopes.find(item => item.workspace_id === intent.context.workspace_id
-      && item.workstream_id === intent.context.workstream_id);
-    if (!scope || await revoked(dir, record.policy_id)) fail();
-    const actual = await resolveWorkspace({ workspace_id: scope.workspace_id }, { mutation: true });
-    if (!matchingContext(actual, scope) || await revoked(dir, record.policy_id)
-      || clock() >= record.plan.expires_at_ms) fail();
+    const context = intent.context;
+    const appliesToProject = projectPolicy(record.plan);
+    if ((!appliesToProject && !hasExactScope(record.plan, context)) || await revoked(dir, record.policy_id)) fail();
+    const actual = observedWorkspace ?? await resolveWorkspace({ workspace_id: context.workspace_id }, { mutation: true });
+    if (!matchingContext(actual, context) || (appliesToProject && !hasBootstrapPolicy(record, actual))
+      || await revoked(dir, record.policy_id) || !timeValid(record, clock())) fail();
   }
   async function authorize(intent) {
     try {
@@ -140,35 +175,65 @@ export function createPiStandingAuthorizationReader({ root, resolveWorkspace, cl
       await check(dir, record, intent);
     } catch { fail(); }
   }
-  async function bind(intent, { authenticatedPrincipal } = {}) {
+  async function selectPolicy(intent, { authenticatedPrincipal } = {}, allowAbsent = false) {
     try {
       if (!principalValid(authenticatedPrincipal) || intent.standing_authorization !== undefined
         || intent.task_authorization_id !== undefined || intent.bootstrap) fail();
       const dir = await directory(root);
-      const files = (await readdir(dir)).filter(name => /^pi_standing_[a-f0-9]{32}\.approved\.json$/u.test(name));
-      if (files.length > maxPolicies) fail();
+      const files = await approvedFiles(dir);
       const matches = [];
+      let scopePreviouslyApproved = false;
+      let observedWorkspace;
       for (const name of files) {
-        const id = name.slice(0, -".approved.json".length);
+        const id = approvedId(name);
         const record = await readRecord(dir, id);
-        const now = clock();
-        if (record.plan.principal !== authenticatedPrincipal || now < record.issued_at_ms
-          || now >= record.plan.expires_at_ms || await revoked(dir, id)
-          || !record.plan.scopes.some(scope => scope.workspace_id === intent.context.workspace_id
-            && scope.workstream_id === intent.context.workstream_id)) continue;
+        if (record.plan.principal !== authenticatedPrincipal || record.plan.project_id !== intent.context?.project_id) continue;
+        if (projectPolicy(record.plan)) {
+          observedWorkspace ??= await resolveWorkspace({ workspace_id: intent.context.workspace_id }, { mutation: true });
+          if (!matchingContext(observedWorkspace, intent.context)) fail();
+          if (!hasBootstrapPolicy(record, observedWorkspace)) continue;
+        } else if (!hasExactScope(record.plan, intent.context)) continue;
+        scopePreviouslyApproved = true;
+        if (!timeValid(record, clock()) || await revoked(dir, id)) continue;
         matches.push(record);
       }
       // Ambiguous overlapping policies are an operator error, not a chance
       // to combine capability lists or choose a more permissive policy.
+      // Only verified absence of any matching historical policy permits the
+      // independent legacy binding route. Denial, expiry, revocation, corrupt
+      // storage and insufficient capabilities never trigger that fallback.
+      if (allowAbsent && !scopePreviouslyApproved) {
+        observedWorkspace ??= await resolveWorkspace({ workspace_id: intent.context.workspace_id }, { mutation: true });
+        if (!matchingContext(observedWorkspace, intent.context) || observedWorkspace.bootstrap_policy_sha256 !== undefined) fail();
+        return null;
+      }
       if (matches.length !== 1) fail();
       const record = matches[0];
-      const proof = { policy_id: record.policy_id, policy_sha256: hashExecutionInput(record), principal: authenticatedPrincipal };
-      const bound = { ...intent, standing_authorization: proof };
-      await check(dir, record, bound);
+      const bound = { ...intent, standing_authorization: policyProof(record) };
+      await check(dir, record, bound, observedWorkspace);
       return bound;
     } catch { fail(); }
   }
-  return Object.freeze({ bind, authorize });
+  async function selectForBootstrap(authenticatedPrincipal) {
+    try {
+      if (!principalValid(authenticatedPrincipal)) fail();
+      const dir = await directory(root);
+      let selected;
+      for (const name of await approvedFiles(dir)) {
+        const record = await readRecord(dir, approvedId(name));
+        if (!projectPolicy(record.plan) || record.plan.principal !== authenticatedPrincipal
+          || !timeValid(record, clock()) || await revoked(dir, record.policy_id)) continue;
+        if (selected) fail();
+        selected = record;
+      }
+      if (!selected) return undefined;
+      if (!timeValid(selected, clock()) || await revoked(dir, selected.policy_id)) fail();
+      return hashExecutionInput(selected);
+    } catch { fail(); }
+  }
+  const bind = (intent, options) => selectPolicy(intent, options);
+  const bindIfApplicable = (intent, options) => selectPolicy(intent, options, true);
+  return Object.freeze({ bind, bindIfApplicable, authorize, selectForBootstrap });
 }
 
 // Operator-only composition. This is deliberately not an MCP tool or a
@@ -180,15 +245,18 @@ export function createPiStandingPolicyPublisher({ root, resolveWorkspace, clock 
     const plan = JSON.parse(JSON.stringify(input));
     const now = clock();
     if (!validPlan(plan) || !Number.isSafeInteger(now) || now < 0
-      || plan.expires_at_ms <= now || plan.expires_at_ms - now > maxDuration) fail("INVALID_STANDING_POLICY_PLAN");
-    for (const scope of plan.scopes) {
-      if (!matchingContext(await resolveWorkspace({ workspace_id: scope.workspace_id }, { mutation: true }), scope))
-        fail("STANDING_WORKSPACE_UNAVAILABLE");
+      || !validExpiry(plan.expires_at_ms, now)) fail("INVALID_STANDING_POLICY_PLAN");
+    const workspaceContexts = [];
+    for (const scope of plan.scopes ?? []) {
+      const actual = await resolveWorkspace({ workspace_id: scope.workspace_id }, { mutation: true });
+      if (!matchingContext(actual, scope)) fail("STANDING_WORKSPACE_UNAVAILABLE");
+      workspaceContexts.push(actual);
     }
-    return { plan, plan_sha256: hashExecutionInput(plan) };
+    return { plan, plan_sha256: hashExecutionInput(plan), workspaceContexts };
   }
   async function preview(input) {
-    return { ...await prepare(input), publication_performed: false };
+    const { plan, plan_sha256 } = await prepare(input);
+    return { plan, plan_sha256, publication_performed: false };
   }
   async function issue(input, reviewedDigest) {
     const { plan, plan_sha256 } = await prepare(input);
@@ -197,18 +265,21 @@ export function createPiStandingPolicyPublisher({ root, resolveWorkspace, clock 
     const lock = path.join(dir, ".standing-policy.publish.lock");
     const handle = await open(lock, "wx", 0o600);
     try {
-      const files = (await readdir(dir)).filter(name => /^pi_standing_[a-f0-9]{32}\.approved\.json$/u.test(name));
+      const files = await approvedFiles(dir, "STANDING_POLICY_STORE_FULL");
       if (files.length >= maxPolicies) fail("STANDING_POLICY_STORE_FULL");
+      const priorPolicies = [];
       for (const name of files) {
-        const id = name.slice(0, -".approved.json".length);
-        const record = await readRecord(dir, id);
-        if (record.plan.principal === plan.principal && clock() < record.plan.expires_at_ms
-          && !await revoked(dir, id) && record.plan.scopes.some(scope => plan.scopes.some(item =>
-            scopeKey(scope) === scopeKey(item)))) fail("STANDING_POLICY_SCOPE_ALREADY_APPROVED");
+        const record = await readRecord(dir, approvedId(name));
+        if (record.plan.principal === plan.principal && record.plan.project_id === plan.project_id)
+          priorPolicies.push(record);
       }
-      // Recheck context and expiry after lock acquisition; no workspace
-      // may be substituted between the reviewed plan and the record.
-      await prepare(plan);
+      // Check the exact registered scopes again under the publication lock.
+      const { workspaceContexts } = await prepare(plan);
+      for (const record of priorPolicies) {
+        if (overlappingPolicy(record, plan, workspaceContexts)
+          && (record.plan.expires_at_ms === null || clock() < record.plan.expires_at_ms)
+          && !await revoked(dir, record.policy_id)) fail("STANDING_POLICY_SCOPE_ALREADY_APPROVED");
+      }
       const record = { kind: "operator_approved_engineering_v1",
         policy_id: "pi_standing_" + randomUUID().replaceAll("-", ""),
         issued_at_ms: clock(), plan, plan_sha256 };
@@ -229,14 +300,13 @@ export function createPiStandingPolicyPublisher({ root, resolveWorkspace, clock 
   }
   async function list() {
     const dir = await directory(root);
-    const files = (await readdir(dir)).filter(name => /^pi_standing_[a-f0-9]{32}\.approved\.json$/u.test(name));
-    if (files.length > maxPolicies) fail("STANDING_POLICY_STORE_FULL");
+    const files = await approvedFiles(dir, "STANDING_POLICY_STORE_FULL");
     const records = [];
     for (const name of files.sort()) {
-      const id = name.slice(0, -".approved.json".length);
+      const id = approvedId(name);
       const record = await readRecord(dir, id);
       records.push({ ...record, policy_sha256: hashExecutionInput(record),
-        revoked: await revoked(dir, id), expired: clock() >= record.plan.expires_at_ms });
+        revoked: await revoked(dir, id), expired: record.plan.expires_at_ms !== null && clock() >= record.plan.expires_at_ms });
     }
     return records;
   }

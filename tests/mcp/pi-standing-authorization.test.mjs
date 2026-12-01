@@ -9,7 +9,7 @@ import { createPiTaskPolicy } from "../../server/src/pi-task-authorization.mjs";
 import { createPiProductionExecutionController, assertPiManagedMcpCall } from "../../server/src/pi-production-execution-controller.mjs";
 import { createPiProductionRouteStore } from "../../server/src/pi-production-execution-route.mjs";
 import { createDevOperationJournalService } from "../../server/src/mcp-development-journal-tools.mjs";
-import { createExecutionIntent } from "../../server/src/pi-execution-contract.mjs";
+import { createExecutionIntent, hashExecutionInput, REQUIRED_DECISION_BOUNDARIES } from "../../server/src/pi-execution-contract.mjs";
 
 const workspace = (w, s) => ({ project_id: "writer_workbench", workspace_id: "dev_workspace_" + w.repeat(24),
   workstream_id: "dev_workstream_20261125-010000_" + s.repeat(12), workspace_type: "isolated_worktree",
@@ -41,6 +41,7 @@ async function fixture(t) {
   const calls = [];
   const controller = () => createPiProductionExecutionController({ journal, route,
     authorizeTask: createPiTaskPolicy({ required: true, authorizeStanding: reader().authorize }),
+    selectBootstrapStandingPolicy: reader().selectForBootstrap,
     transport: { resolveWorkspace,
       queryOperation: () => assert.fail("no reconciliation expected"),
       callTool: async ({ name, arguments: args }) => {
@@ -49,8 +50,9 @@ async function fixture(t) {
         return { ok: true };
       },
     } });
-  const adapt = (request, auth = authentication) => adaptPiEngineeringIngress(request, {
+  const adapt = (request, auth = authentication, approvalSource) => adaptPiEngineeringIngress(request, {
     authentication: auth, resolveWorkspace, standingApprovalSource: reader().bind,
+    automaticStandingApprovalSource: reader().bindIfApplicable, approvalSource,
     requireTaskAuthorization: true,
   });
   const approve = async (input = plan()) => {
@@ -158,4 +160,214 @@ test("operator review digest and overlapping policy protections are fail closed"
   const replacement = await f.approve();
   assert.notEqual(replacement.policy_id, issued.policy_id);
   assert.equal((await f.adapt(source("replacement"))).standing_authorization.policy_id, replacement.policy_id);
+});
+
+test("explicit nonexpiring policy survives time and restart, but never revocation or scope changes", async t => {
+  const f = await fixture(t);
+  const permanent = { ...plan(), expires_at_ms: null };
+  const preview = await f.publisher.preview(permanent);
+  assert.equal(preview.plan.expires_at_ms, null);
+  await assert.rejects(f.publisher.issue(plan(), preview.plan_sha256),
+    { code: "STANDING_POLICY_APPROVAL_MISMATCH" });
+  const issued = await f.publisher.issue(permanent, preview.plan_sha256);
+  const before = await f.adapt(source("before"));
+  await f.controller().submit(before, { authentication });
+  f.setTime(100 + 365 * 86400000);
+  const worker = f.controller();
+  const pending = await worker.discover();
+  assert.equal(pending.length, 1);
+  assert.equal((await worker.execute(pending[0].intent)).state.status, "COMPLETED");
+  const after = await f.adapt(source("after-year"));
+  assert.equal(after.standing_authorization.policy_id, issued.policy_id);
+  assert.equal(after.task_authorization_id, undefined);
+  assert.equal((await f.publisher.list())[0].expired, false);
+  await assert.rejects(f.approve({ ...plan(), expires_at_ms: 100 + 366 * 86400000 }),
+    { code: "STANDING_POLICY_SCOPE_ALREADY_APPROVED" });
+  await assert.rejects(f.adapt(source("outside-permanent", unrelated)), { code: "PERMISSION_DENIED" });
+  await assert.rejects(f.adapt(source("wrong-principal"), { ...authentication, principal: "other" }),
+    { code: "PERMISSION_DENIED" });
+  f.contexts.set(first.workspace_id, { ...first, healthy: false });
+  // Ingress rejects an unhealthy workspace before policy binding; the reader
+  // independently refuses an already-bound intent at the dispatch boundary.
+  await assert.rejects(f.adapt(source("unhealthy")), { code: "WORKSPACE_IDENTITY_MISMATCH" });
+  await assert.rejects(f.reader().authorize(after), { code: "PERMISSION_DENIED" });
+  f.contexts.set(first.workspace_id, first);
+  await f.controller().submit(after, { authentication });
+  await f.publisher.revoke(issued.policy_id);
+  assert.equal((await f.controller().execute(after)).state.last_error.code, "PERMISSION_DENIED");
+  await assert.rejects(f.adapt(source("after-revoke-permanent")), { code: "PERMISSION_DENIED" });
+  assert.equal((await f.publisher.list())[0].revoked, true);
+  assert.equal(f.calls.length, 1);
+  assert.equal((await f.journal.status()).chain_verified, true);
+});
+
+test("permanence requires explicit null; malformed expiry and overlapping finite policies fail closed", async t => {
+  const f = await fixture(t);
+  const { expires_at_ms, ...omitted } = plan();
+  for (const candidate of [omitted, { ...plan(), expires_at_ms: "never" },
+    { ...plan(), expires_at_ms: false }, { ...plan(), expires_at_ms: 0 },
+    { ...plan(), expires_at_ms: 100 + 31 * 86400000 }]) {
+    await assert.rejects(f.publisher.preview(candidate), { code: "INVALID_STANDING_POLICY_PLAN" });
+  }
+  const finite = await f.approve();
+  await assert.rejects(f.approve({ ...plan(), expires_at_ms: null }), { code: "STANDING_POLICY_SCOPE_ALREADY_APPROVED" });
+  f.setTime(1000);
+  assert.equal((await f.publisher.list()).find(p => p.policy_id === finite.policy_id).expired, true);
+  const permanent = await f.approve({ ...plan(), expires_at_ms: null });
+  assert.equal((await f.adapt(source("replacement-after-expiry"))).standing_authorization.policy_id, permanent.policy_id);
+  f.setTime(999);
+  // Clock rollback must not make the newer permanent record usable before issuance.
+  await assert.rejects(f.reader().authorize({ ...(await f.adapt(source("old-record"))),
+    standing_authorization: { policy_id: permanent.policy_id, policy_sha256: permanent.policy_sha256, principal } }),
+    { code: "PERMISSION_DENIED" });
+});
+
+test("unified autonomous ingress binds an existing policy without caller authorization IDs", async t => {
+  const f = await fixture(t);
+  const auto = (id, ws = first, overrides = {}) => source(id, ws, { request_kind: "autonomous_engineering", ...overrides });
+  const policy = await f.approve({ ...plan(), expires_at_ms: null });
+  const neverFallback = () => assert.fail("standing policy must not use legacy binding");
+  const bound = await f.adapt(auto("unified"), authentication, neverFallback);
+  const legacy = await f.adapt(source("unified"));
+  assert.deepEqual(bound, legacy);
+  assert.equal(bound.task_authorization_id, undefined);
+  assert.equal(bound.standing_authorization.policy_id, policy.policy_id);
+  await f.controller().submit(bound, { authentication });
+  assert.equal((await f.controller().execute(bound)).state.status, "COMPLETED");
+  assert.equal(f.calls.length, 1);
+  // An existing policy is not silently bypassed by requesting additional capabilities.
+  await assert.rejects(f.adapt(auto("extra-capability", first, {
+    requested_actions: [{ step_id: "verify", capability: "verification.focused", input: { suite: "mcp_hermetic_core" } }],
+  }), authentication, neverFallback), { code: "PERMISSION_DENIED" });
+  await assert.rejects(f.adapt(auto("forged", first, { standing_authorization: bound.standing_authorization }),
+    authentication, neverFallback), { code: "PERMISSION_DENIED" });
+  await assert.rejects(f.adapt(auto("local"), { ...authentication, local: true }, neverFallback),
+    { code: "PERMISSION_DENIED" });
+  await f.publisher.revoke(policy.policy_id);
+  await assert.rejects(f.adapt(auto("revoked"), authentication, neverFallback), { code: "PERMISSION_DENIED" });
+});
+
+test("automatic legacy binding is consulted only for verified absence of standing history", async t => {
+  const f = await fixture(t);
+  const auto = (id, ws = first) => source(id, ws, { request_kind: "autonomous_engineering" });
+  const seen = [];
+  const oldBinding = async (request, identity) => {
+    seen.push({ request, identity });
+    // Exercise selection, not authorization. An independent binding must still approve.
+    throw Object.assign(new Error("LEGACY_BINDING_NOT_APPROVED"), { code: "LEGACY_BINDING_NOT_APPROVED" });
+  };
+  await assert.rejects(f.adapt(auto("no-history"), authentication, oldBinding), { code: "LEGACY_BINDING_NOT_APPROVED" });
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].identity.authenticatedPrincipal, principal);
+  const policy = await f.approve();
+  await assert.rejects(f.adapt(auto("unrelated", unrelated), authentication, oldBinding), { code: "LEGACY_BINDING_NOT_APPROVED" });
+  assert.equal(seen.length, 2);
+  f.setTime(1000);
+  await assert.rejects(f.adapt(auto("expired"), authentication, oldBinding), { code: "PERMISSION_DENIED" });
+  assert.equal(seen.length, 2);
+  const file = path.join(f.grants, policy.policy_id + ".approved.json");
+  await writeFile(file, "invalid JSON");
+  await assert.rejects(f.adapt(auto("corrupt-store", unrelated), authentication, oldBinding), { code: "PERMISSION_DENIED" });
+  assert.equal(seen.length, 2);
+  assert.deepEqual(f.calls, []);
+});
+
+const projectPlan = (overrides = {}) => ({
+  schema_version: 2, project_id: "writer_workbench", scope: "project_bootstrap", principal,
+  capabilities: ["filesystem.write", "filesystem.read"], expires_at_ms: null, ...overrides,
+});
+function bootstrapIntent(intent_id) {
+  const begin = { step_id: "begin", capability: "workspace.begin_workstream", input: { label: "R16 bootstrap fixture" },
+    idempotency_key: "begin-" + intent_id, depends_on: [] };
+  const isolate = { step_id: "isolate", capability: "workspace.create_isolated", input: {},
+    idempotency_key: "isolate-" + intent_id, depends_on: ["begin"] };
+  return createExecutionIntent({
+    schema_version: 1, bootstrap: true, intent_id, goal: "Register an isolated engineering workspace",
+    context: { project_id: "writer_workbench", workspace_id: "dev_workspace_shared_repository_v1", workstream_id: null },
+    requested_actions: [begin, isolate], constraints: [],
+    permissions: { read: false, workspace_create: true, write: false, tests: false, commit: false, integrate: false, push: false },
+    mutation_plan: [begin, isolate].map(action => ({ step_id: action.step_id, target: "bootstrap_workstream",
+      expected_change: "Register the exact workspace lifecycle", input_sha256: hashExecutionInput(action.input) })),
+    verification: { focused: [], affected: [], full: [] }, completion_conditions: ["Record durable workspace identity"],
+    decision_boundaries: [...REQUIRED_DECISION_BOUNDARIES],
+  });
+}
+
+test("one operator project approval covers multiple fresh workspaces while exact legacy scopes stay bounded", async t => {
+  const f = await fixture(t);
+  const legacy = await f.approve({ ...plan(), scopes: [scope(first)] });
+  const project = await f.approve(projectPlan());
+  const fresh = workspace("8", "9");
+  const prior = await f.adapt(source("legacy-after-project", first));
+  assert.equal(prior.standing_authorization.policy_id, legacy.policy_id);
+  assert.equal(await f.reader().selectForBootstrap("other"), undefined);
+  assert.equal(await f.reader().selectForBootstrap(principal), project.policy_sha256);
+  await assert.rejects(f.approve(projectPlan()), { code: "STANDING_POLICY_SCOPE_ALREADY_APPROVED" });
+  await assert.rejects(f.publisher.preview(projectPlan({ project_id: "different-project" })), { code: "INVALID_STANDING_POLICY_PLAN" });
+  await assert.rejects(f.adapt(source("existing-unbound", second)), { code: "PERMISSION_DENIED" });
+  const newWorkspaces = [second, fresh].map(ws => ({ ...ws, bootstrap_policy_sha256: project.policy_sha256 }));
+  for (const ws of newWorkspaces) f.contexts.set(ws.workspace_id, ws);
+  await assert.rejects(f.approve({ ...plan(), scopes: [scope(second)] }), { code: "STANDING_POLICY_SCOPE_ALREADY_APPROVED" });
+  for (const [index, ws] of newWorkspaces.entries()) {
+    const request = source("project-write-" + index, ws, { request_kind: "autonomous_engineering" });
+    const bound = await f.adapt(request);
+    assert.equal(bound.standing_authorization.policy_id, project.policy_id);
+    await f.reader().authorize(bound);
+    await assert.rejects(f.adapt(request, { ...authentication, principal: "other" }), { code: "PERMISSION_DENIED" });
+  }
+  const ws = newWorkspaces[0];
+  const existing = await f.adapt(source("revoke-project", ws));
+  await f.controller().submit(existing, { authentication });
+  await f.publisher.revoke(project.policy_id);
+  const replacement = await f.approve(projectPlan());
+  assert.equal(await f.reader().selectForBootstrap(principal), replacement.policy_sha256);
+  await assert.rejects(f.reader().authorize(existing), { code: "PERMISSION_DENIED" });
+  await assert.rejects(f.adapt(source("revoked-workspace", ws, { request_kind: "autonomous_engineering" }), authentication,
+    () => assert.fail("revoked matching project policy cannot fall back")), { code: "PERMISSION_DENIED" });
+  const result = await f.controller().execute(existing);
+  assert.equal(result.state.last_error.code, "PERMISSION_DENIED");
+  assert.equal(f.calls.length, 0);
+});
+
+test("authenticated bootstrap policy provenance survives restart without changing caller keys", async t => {
+  const f = await fixture(t);
+  const historical = bootstrapIntent("existing-legacy-bootstrap");
+  const legacy = await f.controller().admit(historical);
+  const original = bootstrapIntent("authenticated-project");
+  const approved = await f.approve(projectPlan());
+  const admitted = await f.controller().submit(original, { authentication });
+  assert.deepEqual(admitted.intent, original);
+  const pending = await f.controller().discover();
+  const proof = (await f.journal.readExecutionProjections()).find(event =>
+    event.execution_projection.state.operation_id === admitted.state.operation_id && event.execution_projection.revision === 1);
+  assert.equal(proof.result.bootstrap_policy_sha256, approved.policy_sha256);
+  assert.equal(proof.result.bootstrap_principal_sha256, hashExecutionInput(principal));
+  assert.equal(pending.find(item => item.state.operation_id === admitted.state.operation_id).state.intent_hash, admitted.state.intent_hash);
+  await assert.rejects(f.controller().submit(original, { authentication: { ...authentication, principal: "other" } }),
+    { code: "PERMISSION_DENIED" });
+  await assert.rejects(f.controller().submit(original), { code: "PERMISSION_DENIED" });
+  const replayedLegacy = await f.controller().submit(historical, { authentication });
+  assert.equal(replayedLegacy.state.operation_id, legacy.state.operation_id);
+  assert.equal((await f.journal.readExecutionProjections()).find(event =>
+    event.execution_projection.state.operation_id === legacy.state.operation_id).result.bootstrap_policy_sha256, undefined);
+  await f.publisher.revoke(approved.policy_id);
+  assert.equal((await f.controller().submit(original, { authentication })).state.operation_id, admitted.state.operation_id);
+});
+
+test("a workspace with missing or rewritten bootstrap evidence never enters automatic legacy binding", async t => {
+  const f = await fixture(t);
+  const approved = await f.approve(projectPlan());
+  f.contexts.set(second.workspace_id, { ...second, bootstrap_policy_sha256: approved.policy_sha256 });
+  const file = path.join(f.grants, approved.policy_id + ".approved.json");
+  const changed = JSON.parse(await readFile(file, "utf8"));
+  changed.plan.capabilities = ["filesystem.write"];
+  changed.plan_sha256 = hashExecutionInput(changed.plan);
+  await writeFile(file, JSON.stringify(changed));
+  const auto = id => source(id, second, { request_kind: "autonomous_engineering" });
+  const forbiddenFallback = () => assert.fail("unresolved bootstrap proof must not use automatic legacy binding");
+  await assert.rejects(f.adapt(auto("rewritten-policy"), authentication, forbiddenFallback), { code: "PERMISSION_DENIED" });
+  await rm(file);
+  await assert.rejects(f.adapt(auto("missing-policy"), authentication, forbiddenFallback), { code: "PERMISSION_DENIED" });
+  const exact = await f.approve({ ...plan(), scopes: [scope(second)] });
+  assert.equal((await f.adapt(auto("operator-exact-policy"))).standing_authorization.policy_id, exact.policy_id);
 });

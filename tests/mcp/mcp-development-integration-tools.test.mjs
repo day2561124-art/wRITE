@@ -9,6 +9,7 @@ import { pathToFileURL } from "node:url";
 import test from "node:test";
 import "./mcp-integration-verification-router.test.mjs";
 import "./mcp-verification-manifest.test.mjs";
+import "./mcp-independent-verification-evidence.test.mjs";
 import {
   DEV_INTEGRATION_SCHEMA_VERSION,
   createDevIntegrationService,
@@ -969,3 +970,452 @@ console.log("- persistent candidate identity, exact validation, and cleanup: pas
 console.log("- ancestry, fast-forward, merge-tree, merge commit, and conflict rejection: passed");
 console.log("- dependency, serial race, source/dependency stale validation: passed");
 console.log("- dirty-main carry-forward and overlap rejection: passed");
+
+test("R16 real candidate preflight survives a lost response with exact Journal evidence and no duplicate candidate", async t => {
+  const harness = await createHarness("r16-managed-preflight");
+  t.after(() => harness.cleanup());
+  const source = await harness.createSource({ changes: { "r16.txt": "fixture\n" } });
+  const journalRoot = path.join(harness.root, "r16-journal");
+  const journal = createDevOperationJournalService({ storageRoot: journalRoot });
+  const service = harness.createService({ journal });
+  const { createPiReliableMcpAdapter } = await import("../../server/src/pi-mcp-reliable-adapter.mjs");
+  const { createPiLifecycleScopeVerifier } = await import("../../server/src/pi-lifecycle-scope.mjs");
+  const { hashExecutionInput, REQUIRED_DECISION_BOUNDARIES } = await import("../../server/src/pi-execution-contract.mjs");
+  const context = { project_id: "writer_workbench", workstream_id: source.workstream_id, workspace_id: source.workspace_id };
+  const input = { workstream_id: source.workstream_id, expected_workstream_revision: 1 };
+  const intent = { schema_version: 1, intent_id: "r16-real-preflight-fixture", goal: "Verify disposable candidate preflight",
+    context, constraints: ["Disposable repository only"],
+    requested_actions: [{ step_id: "preflight", capability: "git.integration_preflight", input, depends_on: [], idempotency_key: "r16-real-preflight-key" }],
+    mutation_plan: [{ step_id: "preflight", target: source.workstream_id, expected_change: "Create one exact candidate", input_sha256: hashExecutionInput(input) }],
+    verification: { focused: [], affected: [], full: [] }, completion_conditions: ["Observe exact candidate"],
+    permissions: { read: false, write: false, workspace_create: false, tests: false, commit: false, integrate: true, push: false },
+    decision_boundaries: [...REQUIRED_DECISION_BOUNDARIES] };
+  let sends = 0;
+  const verifyScope = createPiLifecycleScopeVerifier({
+    getWorkstream: async ({ workstream_id }) => harness.workstreams.get(workstream_id),
+    getCheckpoint: async () => null, getOperation: args => journal.getOperation(args),
+    getIntegrationCandidate: args => service.getCandidate(args), validationAllowed: async () => false,
+  });
+  const makeAdapter = (callTool, store = journal) => createPiReliableMcpAdapter({
+    callTool, queryOperation: args => store.getOperation(args),
+    resolveWorkspace: async () => null, verifyScope,
+  });
+  const first = makeAdapter(async request => {
+    sends++;
+    assert.equal(request.name, "dev_workspace_integration_preflight");
+    const outcome = await journal.executeReconciled({
+      reconciliation_key: request._meta.reconciliation_key,
+      request_fingerprint_sha256: hashExecutionInput({ tool_name: request.name, arguments: request.arguments }),
+      tool_name: request.name,
+      resolve_workspace_scope: async () => ({ workspace_id: source.workspace_id, workstream_id: source.workstream_id }),
+    }, async () => ({ content: [{ type: "text", text: JSON.stringify(await service.preflight(request.arguments)) }] }));
+    assert.equal(outcome.reconciled, false);
+    throw Object.assign(new Error("fixture loses response after real candidate creation"), { code: "TIMEOUT" });
+  });
+  await assert.rejects(first.execute(intent, "preflight"), { code: "TIMEOUT" });
+  const reopened = createDevOperationJournalService({ storageRoot: journalRoot });
+  const restored = makeAdapter(async () => assert.fail("must not replay candidate creation"), reopened);
+  const result = await restored.reconcile(intent, "preflight");
+  assert.equal(result.verdict, "completed");
+  const facts = result.receipt.evidence.original_result;
+  assert.equal(facts.integration_commit, source.sourceHead);
+  assert.equal(facts.workspace_id, source.workspace_id);
+  assert.equal(facts.workstream_id, source.workstream_id);
+  const persisted = await harness.createService().getCandidate({ integration_candidate_id: facts.integration_candidate_id });
+  assert.equal(persisted.revision, facts.revision);
+  assert.equal(persisted.state, "preflight_passed");
+  const candidates = await service.listCandidates({ workstream_id: source.workstream_id });
+  assert.equal(candidates.total, 1);
+  assert.equal(sends, 1);
+  assert.equal((await reopened.status()).chain_verified, true);
+  assert.equal((await git(harness.repositoryRoot, ["rev-parse", "HEAD"])).stdout.trim(), harness.baseHead);
+
+  // Exercise actual candidate materialization, diff checks, cleanup and
+  // persisted validation receipt. Suite results below are injected fixture
+  // observations, NOT production or full isolated test-suite execution.
+  const validationService = harness.createService({ journal: reopened,
+    validationRunner: async (integrationPath, candidate) => {
+      const observedHead = (await git(integrationPath, ["rev-parse", "HEAD"])).stdout.trim();
+      assert.equal(observedHead, source.sourceHead);
+      const results = [];
+      for (const suite of ["mcp", "mcp_tunnel"]) {
+        const op = await reopened.begin({ operation_type: "test_evidence", tool_name: "dev_run_tests",
+          workstream_id: source.workstream_id, workspace_id: source.workspace_id,
+          result: { suite, head: observedHead, fixture: true } });
+        await reopened.complete(op.operation_id, { result: { suite, head: observedHead,
+          passed: true, execution_ok: true, timed_out: false, fixture: true } });
+        results.push({ suite, operation_id: op.operation_id, head: observedHead,
+          passed: true, execution_ok: true, timed_out: false, exit_code: 0, duration_ms: 1 });
+      }
+      return results;
+    },
+  });
+  const validateInput = { integration_candidate_id: facts.integration_candidate_id, expected_revision: persisted.revision };
+  const validationIntent = { ...intent, intent_id: "r16-real-validation-fixture",
+    goal: "Verify disposable validation receipt with injected suite observations",
+    requested_actions: [{ step_id: "validate", capability: "git.integration_validate", input: validateInput,
+      depends_on: [], idempotency_key: "r16-real-validation-key" }],
+    mutation_plan: [{ step_id: "validate", target: facts.integration_candidate_id,
+      expected_change: "Validate exact disposable candidate", input_sha256: hashExecutionInput(validateInput) }] };
+  const rejected = makeAdapter(async () => assert.fail("protected validation must not dispatch"), reopened);
+  await assert.rejects(rejected.execute(validationIntent, "validate"), { code: "PERMISSION_DENIED" });
+  const allowedVerifier = createPiLifecycleScopeVerifier({
+    getWorkstream: async ({ workstream_id }) => harness.workstreams.get(workstream_id),
+    getCheckpoint: async () => null, getOperation: args => reopened.getOperation(args),
+    getIntegrationCandidate: args => validationService.getCandidate(args), validationAllowed: async () => true,
+  });
+  const validator = createPiReliableMcpAdapter({
+    resolveWorkspace: async () => null, verifyScope: allowedVerifier, queryOperation: args => reopened.getOperation(args),
+    callTool: async request => {
+      sends++;
+      assert.equal(request.name, "dev_workspace_validate_integration");
+      const outcome = await reopened.executeReconciled({
+        reconciliation_key: request._meta.reconciliation_key,
+        request_fingerprint_sha256: hashExecutionInput({ tool_name: request.name, arguments: request.arguments }),
+        tool_name: request.name,
+        resolve_workspace_scope: async () => ({ workspace_id: source.workspace_id, workstream_id: source.workstream_id }),
+      }, async () => ({ content: [{ type: "text", text: JSON.stringify(await validationService.validateIntegration(request.arguments)) }] }));
+      assert.equal(outcome.reconciled, false);
+      throw Object.assign(new Error("fixture loses response after candidate validation"), { code: "TIMEOUT" });
+    },
+  });
+  await assert.rejects(validator.execute(validationIntent, "validate"), { code: "TIMEOUT" });
+  const cold = createDevOperationJournalService({ storageRoot: journalRoot });
+  const recovered = await makeAdapter(async () => assert.fail("must not replay validation"), cold).reconcile(validationIntent, "validate");
+  assert.equal(recovered.verdict, "completed");
+  const verified = recovered.receipt.evidence.original_result;
+  assert.equal(verified.integration_candidate_id, facts.integration_candidate_id);
+  assert.equal(verified.integration_commit, source.sourceHead);
+  assert.equal(verified.candidate_validation_passed, true);
+  assert.equal(verified.candidate_cleanup_pending, false);
+  const ready = await validationService.getCandidate({ integration_candidate_id: facts.integration_candidate_id });
+  assert.equal(ready.state, "ready");
+  assert.equal(ready.revision, verified.revision);
+  assert.equal(ready.integration_workspace.state, "removed");
+  assert.equal((await cold.status()).chain_verified, true);
+  assert.equal((await cold.status()).active_operation_count, 0);
+  assert.equal(sends, 2);
+  assert.equal((await git(harness.repositoryRoot, ["rev-parse", "HEAD"])).stdout.trim(), harness.baseHead);
+});
+
+test("R16 independent candidate evidence binds the real Git risk plan and refuses changed target or partial coverage", async t => {
+  const harness = await createHarness("r16-independent-binding");
+  t.after(() => harness.cleanup());
+  const source = await harness.createSource({ changes: { "r16-independent.txt": "fixture\n" } });
+  const journal = createDevOperationJournalService({ storageRoot: path.join(harness.root, "independent-journal") });
+  const service = harness.createService({ journal });
+  const candidate = await service.preflight({ workstream_id: source.workstream_id, expected_workstream_revision: 1 });
+  const request = { integration_candidate_id: candidate.integration_candidate_id, expected_revision: candidate.revision };
+  const context = await service.getIndependentVerificationContext(request);
+  assert.equal(context.candidate.integration_commit, source.sourceHead);
+  assert.equal(context.candidate.target_head, harness.baseHead);
+  assert.deepEqual(context.plan.changed_paths, ["r16-independent.txt"]);
+  assert.ok(context.plan.required_suites.includes("mcp"));
+  assert.ok(context.plan.required_suites.includes("mcp_tunnel"));
+  assert.equal(context.execution_authorized, false);
+  const { generateKeyPairSync, sign } = await import("node:crypto");
+  const { createIndependentCandidateObserver } = await import("../../server/src/mcp-independent-verification-candidate.mjs");
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const now = Date.now();
+  const workflows = [...context.plan.required_suites, "mcp_pi_postseal"].map(suite => ({
+    suite, platform: "linux", workflow_sha256: "b".repeat(64),
+  }));
+  const policy = { repository: "owner/disposable", issuer: "fixture-issuer", max_age_ms: 60000,
+    suite_workflows: workflows, additional_required: ["mcp_pi_postseal"] };
+  let reads = 0;
+  function envelope(identity, rows = workflows) {
+    const payload = JSON.stringify({ schema_version: 1, issuer: policy.issuer, repository: policy.repository,
+      candidate: identity, issued_at_ms: now - 1000, expires_at_ms: now + 1000,
+      results: rows.map((row, i) => ({ ...row, commit: identity.integration_commit, run_id: 123, job_id: 1000 + i,
+        run_attempt: 1, completed_at_ms: now - 2000, execution_ok: true, passed: true, timed_out: false, skipped: false, exit_code: 0 })) });
+    return { payload, signature: sign(null, Buffer.from(payload), privateKey).toString("base64url") };
+  }
+  const make = overrides => createIndependentCandidateObserver({ integrationService: service, policy, pinnedPublicKey: publicKey,
+    readEnvelope: async identity => { reads++; return envelope(identity); }, journal, clock: () => now, ...overrides });
+  const result = await make()(request);
+  assert.equal(result.verified, true);
+  assert.equal(result.suite_count, workflows.length);
+  assert.equal(result.execution_authorized, false);
+  const unchanged = await service.getCandidate({ integration_candidate_id: candidate.integration_candidate_id });
+  assert.equal(unchanged.state, "preflight_passed");
+  assert.equal(unchanged.revision, candidate.revision);
+  assert.equal(unchanged.validation_report, null);
+  assert.equal(unchanged.integration_workspace.state, "not_materialized");
+  const insufficient = await make({ policy: { ...policy, suite_workflows: workflows.slice(1) } })(request);
+  assert.equal(insufficient.verified, false);
+  assert.equal(reads, 1, "incomplete policy must not read an envelope");
+  assert.equal((await make({ readEnvelope: async identity => envelope(identity, workflows.slice(1)) })(request)).code, "VERIFICATION_COVERAGE_MISMATCH");
+  await assert.rejects(service.getIndependentVerificationContext({ ...request, expected_revision: 0 }), { code: "INDEPENDENT_VERIFICATION_REVISION_REQUIRED" });
+  await assert.rejects(service.getIndependentVerificationContext({ ...request, required_suites: ["mcp_hermetic_core"] }));
+  const before = (await journal.verify()).events.length;
+  const raced = make({ readEnvelope: async identity => {
+    await writeFile(path.join(harness.repositoryRoot, "target-change.txt"), "new target\n");
+    await git(harness.repositoryRoot, ["add", "target-change.txt"]);
+    await git(harness.repositoryRoot, ["commit", "-m", "advance target during evidence read"]);
+    return envelope(identity);
+  } });
+  assert.equal((await raced(request)).verified, false);
+  await assert.rejects(service.getIndependentVerificationContext(request), { code: "INDEPENDENT_VERIFICATION_CANDIDATE_STALE" });
+  assert.equal((await journal.verify()).events.length, before);
+  assert.equal((await service.getCandidate({ integration_candidate_id: candidate.integration_candidate_id })).state, "preflight_passed");
+  assert.equal((await journal.status()).chain_verified, true);
+});
+
+test("R16 independent candidate evidence rechecks signed receipt at apply without treating observation as authority", async () => {
+  const { generateKeyPairSync, sign } = await import("node:crypto");
+  const { createIndependentCandidateEvidenceGate } = await import("../../server/src/mcp-independent-verification-candidate.mjs");
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const now = Date.now();
+  let currentTime = now;
+  const candidate = { integration_candidate_id: "dev_integration_20261127-010000_aabbccddeeff",
+    revision: 2, state: "preflight_passed", source_head: "1".repeat(40),
+    target_head: "2".repeat(40), integration_commit: "3".repeat(40) };
+  const row = { suite: "all", platform: "linux", workflow_sha256: "4".repeat(64) };
+  const policy = { repository: "owner/disposable", issuer: "fixture-issuer", max_age_ms: 60000,
+    suite_workflows: [row], additional_required: [] };
+  const plan = { required_suites: ["all"] };
+  let jobId = 2;
+  let reads = 0;
+  const readEnvelope = async identity => {
+    reads++;
+    const payload = JSON.stringify({ schema_version: 1, issuer: policy.issuer, repository: policy.repository,
+      candidate: identity, issued_at_ms: now - 1000, expires_at_ms: now + 1000,
+      results: [{ ...row, commit: identity.integration_commit, run_id: 1, job_id: jobId,
+        run_attempt: 1, completed_at_ms: now - 2000, execution_ok: true, passed: true, timed_out: false, skipped: false, exit_code: 0 }] });
+    return { payload, signature: sign(null, Buffer.from(payload), privateKey).toString("base64url") };
+  };
+  const build = overrides => createIndependentCandidateEvidenceGate({ policy, pinnedPublicKey: publicKey,
+    readEnvelope, clock: () => currentTime, ...overrides });
+  const gate = build();
+  const verified = await gate.reviewForValidation(candidate, plan);
+  assert.equal(verified.verified, true);
+  assert.equal(verified.execution_authorized, false);
+  assert.equal(verified.evidence_reference.candidate_revision, candidate.revision);
+  const ready = { ...candidate, revision: 6, state: "ready" };
+  assert.equal((await gate.reviewForApply(ready, plan, verified.evidence_reference)).verified, true);
+  assert.equal(reads, 2);
+  assert.equal((await gate.reviewForApply(ready, plan)).verified, false);
+  assert.equal((await gate.reviewForApply(ready, plan, { ...verified.evidence_reference, candidate_revision: 6 })).verified, false);
+  assert.equal((await gate.reviewForApply(candidate, plan, verified.evidence_reference)).verified, false);
+  assert.equal((await gate.reviewForValidation(candidate, { required_suites: ["mcp_hermetic_core"] })).verified, false);
+  const differentPolicy = build({ policy: { ...policy, max_age_ms: 59999 } });
+  assert.equal((await differentPolicy.reviewForApply(ready, plan, verified.evidence_reference)).code, "INDEPENDENT_EVIDENCE_POLICY_CHANGED");
+  jobId++;
+  assert.equal((await gate.reviewForApply(ready, plan, verified.evidence_reference)).code, "INDEPENDENT_EVIDENCE_RECEIPT_CHANGED");
+  jobId--;
+  currentTime = now + 1000;
+  assert.equal((await gate.reviewForApply(ready, plan, verified.evidence_reference)).code, "VERIFICATION_RECEIPT_EXPIRED");
+  assert.equal(candidate.state, "preflight_passed");
+  assert.equal(ready.state, "ready");
+});
+
+test("R16 independent adoption keeps actual candidate and Journal fences without claiming local tests", async t => {
+  const harness = await createHarness("r16-independent-adoption");
+  t.after(() => harness.cleanup());
+  const journal = createDevOperationJournalService({ storageRoot: path.join(harness.root, "independent-adoption-journal") });
+  const source = await harness.createSource({ changes: { "independent-adoption.txt": "fixture\n" } });
+  const { generateKeyPairSync, sign } = await import("node:crypto");
+  const { createIndependentCandidateEvidenceGate } = await import("../../server/src/mcp-independent-verification-candidate.mjs");
+  const { requireIndependentApplyEvidence } = await import("../../server/src/mcp-independent-verification-adoption.mjs");
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const now = Date.now();
+  let currentTime = now;
+  const rows = ["mcp", "mcp_tunnel"].map(suite => ({ suite, platform: "linux", workflow_sha256: "b".repeat(64) }));
+  const policy = { repository: "owner/disposable", issuer: "fixture-issuer", max_age_ms: 60000, suite_workflows: rows, additional_required: [] };
+  let envelopeAvailable = true;
+  let job = 20;
+  const gate = createIndependentCandidateEvidenceGate({ policy, pinnedPublicKey: publicKey, clock: () => currentTime,
+    readEnvelope: async candidate => {
+      if (!envelopeAvailable) throw Error("source unavailable");
+      const payload = JSON.stringify({ schema_version: 1, issuer: policy.issuer, repository: policy.repository,
+        candidate, issued_at_ms: now - 1000, expires_at_ms: now + 60000 - 1000,
+        results: rows.map((row, i) => ({ ...row, commit: candidate.integration_commit, run_id: 10, job_id: job + i,
+          run_attempt: 1, completed_at_ms: now - 2000, execution_ok: true, passed: true, timed_out: false, skipped: false, exit_code: 0 })) });
+      return { payload, signature: sign(null, Buffer.from(payload), privateKey).toString("base64url") };
+    },
+  });
+  const service = harness.createService({ journal, independentEvidenceGate: gate,
+    clock: () => new Date(currentTime), validationRunner: async () => assert.fail("independent adoption must not run local tests") });
+  const candidate = await service.preflight({ workstream_id: source.workstream_id, expected_workstream_revision: 1 });
+  const req = { integration_candidate_id: candidate.integration_candidate_id, expected_revision: candidate.revision };
+  envelopeAvailable = false;
+  await assert.rejects(service.validateIntegration(req), { code: "INDEPENDENT_VALIDATION_EVIDENCE_REQUIRED" });
+  assert.equal((await service.getCandidate({ integration_candidate_id: req.integration_candidate_id })).state, "preflight_passed");
+  envelopeAvailable = true;
+  const context = await service.getIndependentVerificationContext(req);
+  const ready = await service.validateIntegration(req);
+  assert.equal(ready.state, "ready");
+  assert.equal(ready.integration_workspace.state, "removed");
+  assert.equal(ready.integration_workspace.cleanup_pending, false);
+  assert.equal(ready.validation_report.evidence_source, "independent_signed");
+  assert.deepEqual(ready.validation_report.suites, []);
+  assert.equal(ready.validation_report.verification_manifest.independent_results.length, 2);
+  assert.equal(ready.validation_report.verification_manifest.passed, true);
+  const events = (await journal.verify()).events;
+  assert.equal(events.some(e => e.operation_type === "test_evidence"), false);
+  const proof = await gate.reviewForApply(ready, context.plan, ready.validation_report.evidence_reference);
+  assert.equal(requireIndependentApplyEvidence({ candidate: ready, plan: context.plan, proof, events, nowMs: now }), true);
+  const operation = ready.validation_report.independent_validation_operation_id;
+  assert.throws(() => requireIndependentApplyEvidence({ candidate: ready, plan: context.plan, proof,
+    events: events.filter(e => e.operation_id !== operation || e.stage !== "operation_completed"), nowMs: now }),
+    { code: "INDEPENDENT_APPLY_JOURNAL_EVIDENCE_REQUIRED" });
+  const apply = { integration_candidate_id: ready.integration_candidate_id, expected_revision: ready.revision };
+  const noVerifier = harness.createService({ journal });
+  await assert.rejects(noVerifier.integrate(apply), /INDEPENDENT_APPLY_EVIDENCE_REQUIRED/);
+  job++;
+  await assert.rejects(service.integrate(apply), /INDEPENDENT_APPLY_EVIDENCE_REQUIRED/);
+  job--;
+  currentTime = now + 60000;
+  await assert.rejects(service.integrate(apply), /INDEPENDENT_APPLY_EVIDENCE_REQUIRED/);
+  assert.equal((await git(harness.repositoryRoot, ["rev-parse", "HEAD"])).stdout.trim(), harness.baseHead);
+  currentTime = now;
+  const integrated = await service.integrate(apply);
+  assert.equal(integrated.state, "integrated");
+  assert.equal((await git(harness.repositoryRoot, ["rev-parse", "HEAD"])).stdout.trim(), ready.integration_commit);
+  assert.equal((await journal.status()).chain_verified, true);
+});
+
+test("R16 independent adoption recovers producer exit with active worktree or before and after durable validation terminal", async () => {
+  for (const phase of ["active-worktree","before-terminal","after-terminal"]) {
+    const completed=phase==="after-terminal", active=phase==="active-worktree";
+    const harness = await createHarness(active ? "r16 interruption" : "r16-independent-interruption");
+    try {
+      const runtime = path.join(harness.root, "runtime");
+      const journalRoot = path.join(harness.root, "independent-interruption-journal");
+      const journal = createDevOperationJournalService({ storageRoot: journalRoot });
+      const source = await harness.createSource({ changes: { "independent-interruption.txt": "fixture\n" } });
+      const service = harness.createService({ journal });
+      const candidate = await service.preflight({ workstream_id: source.workstream_id, expected_workstream_revision: 1 });
+      const request = { integration_candidate_id: candidate.integration_candidate_id, expected_revision: candidate.revision };
+      const worker = `
+        import {generateKeyPairSync,sign} from 'node:crypto';
+        import {execFile} from 'node:child_process';
+        import {promisify} from 'node:util';
+        import path from 'node:path';
+        import {createDevIntegrationService} from ${JSON.stringify(pathToFileURL(path.resolve("server/src/mcp-development-integration-tools.mjs")).href)};
+        import {createIndependentCandidateEvidenceGate} from ${JSON.stringify(pathToFileURL(path.resolve("server/src/mcp-independent-verification-candidate.mjs")).href)};
+        import {createDevOperationJournalService} from ${JSON.stringify(pathToFileURL(path.resolve("server/src/mcp-development-journal-tools.mjs")).href)};
+        import {fingerprintMcpMutationRequest} from ${JSON.stringify(pathToFileURL(path.resolve("server/src/mcp-operation-reconciliation-context.mjs")).href)};
+        const journal=createDevOperationJournalService({storageRoot:${JSON.stringify(journalRoot)}});
+        const {publicKey,privateKey}=generateKeyPairSync('ed25519');
+        const rows=['mcp','mcp_tunnel'].map(suite=>({suite,platform:'linux',workflow_sha256:'b'.repeat(64)}));
+        const policy={repository:'owner/disposable',issuer:'fixture-issuer',max_age_ms:60000,suite_workflows:rows,additional_required:[]};
+        const gate=createIndependentCandidateEvidenceGate({policy,pinnedPublicKey:publicKey,readEnvelope:async candidate=>{
+          const now=Date.now();
+          const payload=JSON.stringify({schema_version:1,issuer:policy.issuer,repository:policy.repository,
+            candidate,issued_at_ms:now-1000,expires_at_ms:now+30000,
+            results:rows.map((row,i)=>({...row,commit:candidate.integration_commit,run_id:10,job_id:20+i,
+              run_attempt:1,completed_at_ms:now-2000,execution_ok:true,passed:true,timed_out:false,skipped:false,exit_code:0}))});
+          return {payload,signature:sign(null,Buffer.from(payload),privateKey).toString('base64url')};
+        }});
+        const integrationPath=path.join(${JSON.stringify(path.join(harness.root,".writer-workbench-integrations"))},${JSON.stringify(candidate.integration_candidate_id)});
+        const exec=promisify(execFile);
+        let headReads=0;
+        const gitRunner=async(args,{cwd,timeout=60000,maxBuffer=524288,allowFailure=false,extraEnv={}}={})=>{
+          try{
+            const {stdout,stderr}=await exec(process.platform==='win32'?'git.exe':'git',
+              ['--no-pager','-c','core.fsmonitor=false',...args],
+              {cwd,timeout,maxBuffer,windowsHide:true,shell:false,env:{...process.env,GIT_CONFIG_NOSYSTEM:'1',GIT_TERMINAL_PROMPT:'0',GIT_PAGER:'cat',...extraEnv}});
+            // The second actual HEAD inspection occurs after the durable
+            // testing transition, before any cleanup or report publication.
+            if(${active}&&cwd===integrationPath&&args.join(' ')==='rev-parse --verify HEAD'&&++headReads===2)
+              process.exit(77);
+            return {stdout,stderr,exit_code:0};
+          }catch(error){
+            if(allowFailure&&Number.isInteger(error.code))return {stdout:String(error.stdout??''),stderr:String(error.stderr??''),exit_code:error.code};
+            throw error;
+          }
+        };
+        const service=createDevIntegrationService({
+          ...(${active}?{gitRunner}:{}),
+          repositoryRoot:${JSON.stringify(harness.repositoryRoot)},
+          registryPath:${JSON.stringify(path.join(runtime,"integration_registry.json"))},
+          registryLockPath:${JSON.stringify(path.join(runtime,"integration_registry.lock"))},
+          applyLockPath:${JSON.stringify(path.join(runtime,"integration_apply.lock"))},
+          integrationRootPath:${JSON.stringify(path.join(harness.root,".writer-workbench-integrations"))},
+          workstreamReader:async()=> (${JSON.stringify(harness.workstreams.get(source.workstream_id))}),
+          workspaceReader:async()=> (${JSON.stringify({...harness.workspaces.get(source.workspace_id),
+            healthy:true,registered_branch_matches:true,registry_mapping_consistent:true,git_worktree_head:source.sourceHead})}),
+          independentEvidenceGate:gate,
+          validationRunner:async()=>{throw Error('no local tests');},
+          journal:{...journal,complete:async(...args)=>{
+            if(${completed}) await journal.complete(...args);
+            process.exit(77);
+          }},
+        });
+        const input=${JSON.stringify(request)};
+        await journal.executeReconciled({reconciliation_key:'independent-interruption-fixture',tool_name:'dev_workspace_validate_integration',
+          request_fingerprint_sha256:fingerprintMcpMutationRequest('dev_workspace_validate_integration',input)},async()=>service.validateIntegration(input));
+      `;
+      const child=spawn(process.execPath,["--input-type=module","-e",worker],{cwd:path.resolve("."),windowsHide:true,stdio:"pipe"});
+      let stderr="";
+      child.stderr.on("data",data=>{stderr+=data;});
+      const exit=await new Promise((resolve,reject)=>{child.once("error",reject);child.once("exit",resolve);});
+      assert.equal(exit,77,stderr);
+      const current=await service.getCandidate({integration_candidate_id:candidate.integration_candidate_id});
+      assert.equal(current.state,active?"testing":"validated");
+      assert.equal(current.integration_workspace.state,active?"active":"removed");
+      const integrationPath=path.join(harness.root,".writer-workbench-integrations",current.integration_candidate_id);
+      if(active){
+        assert.equal(current.validation_report,null);
+        assert.equal((await git(integrationPath,["rev-parse","HEAD"])).stdout.trim(),current.integration_commit);
+        assert.equal((await git(integrationPath,["status","--porcelain=v1","--untracked-files=all"])).stdout,"");
+        const registrations=(await git(harness.repositoryRoot,["worktree","list","--porcelain"])).stdout;
+        assert(registrations.includes("locked Writer Workbench integration "+current.integration_candidate_id));
+      }
+      const before=await journal.verify();
+      const start=before.events.find(e=>e.operation_type==="integration_validation"&&e.stage==="operation_started");
+      assert.equal(before.events.some(e=>e.operation_id===start.operation_id&&e.stage==="operation_completed"),completed);
+      const input={integration_candidate_id:current.integration_candidate_id,expected_revision:current.revision,
+        operation_id:start.operation_id,expected_start_hash:start.event_hash};
+      await assert.rejects(service.recoverInterruptedValidation({...input,expected_start_hash:"0".repeat(64)}),/BINDING_MISMATCH/);
+      const liveOwner=harness.createService({journal:{...journal,verify:async()=>{
+        const actual=await journal.verify();
+        return {...actual,events:actual.events.map(e=>e.stage==="operation_started"
+          ? {...e,diagnostic:{...e.diagnostic,owner_pid:process.pid}}:e)};
+      }}});
+      await assert.rejects(liveOwner.recoverInterruptedValidation(input),/OWNER_ACTIVE_OR_UNKNOWN/);
+      assert.equal((await journal.verify()).head.latest_event_hash,before.head.latest_event_hash);
+      if(active){
+        await git(harness.repositoryRoot,["worktree","unlock",integrationPath]);
+        await git(harness.repositoryRoot,["worktree","lock","--reason","different owner",integrationPath]);
+        await assert.rejects(service.recoverInterruptedValidation(input),/INDEPENDENT_RECOVERY_WORKTREE_OWNERSHIP_MISMATCH/);
+        assert.equal((await journal.verify()).head.latest_event_hash,before.head.latest_event_hash);
+        assert.equal((await service.getCandidate({integration_candidate_id:current.integration_candidate_id})).revision,current.revision);
+        await git(harness.repositoryRoot,["worktree","unlock",integrationPath]);
+        await git(harness.repositoryRoot,["worktree","lock","--reason","Writer Workbench integration "+current.integration_candidate_id,integrationPath]);
+        const unexpected=path.join(integrationPath,"unexpected-untracked.txt");
+        await writeFile(unexpected,"preserve this data");
+        await assert.rejects(service.recoverInterruptedValidation(input),/VALIDATION_RECOVERY_DIRTY_WORKTREE/);
+        assert.equal(await readFile(unexpected,"utf8"),"preserve this data");
+        assert.equal((await journal.verify()).head.latest_event_hash,before.head.latest_event_hash);
+        assert.equal((await service.getCandidate({integration_candidate_id:current.integration_candidate_id})).revision,current.revision);
+        await rm(unexpected);
+      }
+      const retired=await service.recoverInterruptedValidation(input);
+      assert.equal(retired.integration_workspace.state,"removed");
+      assert.equal(retired.integration_workspace.cleanup_pending,false);
+      await assert.rejects(access(integrationPath),error=>error.code==="ENOENT");
+      const remaining=(await git(harness.repositoryRoot,["worktree","list","--porcelain"])).stdout;
+      assert(!remaining.includes("locked Writer Workbench integration "+current.integration_candidate_id));
+      assert.equal(retired.state,"failed");
+      assert.equal(retired.failure_reason.code,"INDEPENDENT_VALIDATION_INTERRUPTED");
+      assert.equal(retired.validation_report.passed,false);
+      assert.deepEqual(retired.validation_report.prior_validation_report,current.validation_report);
+      const after=await journal.verify();
+      assert.equal(after.dangling_operations.length,0);
+      assert.equal(after.active_operations.length,0);
+      assert.deepEqual(after.events.slice(0,before.events.length),before.events);
+      const recovered=after.events.slice(before.events.length);
+      assert.equal(recovered.length,completed?1:2);
+      assert.ok(recovered.every(e=>e.stage==="operation_recovered"&&e.result.passed===false&&e.result.independent_interruption===true));
+      assert.equal((await journal.status()).health,"healthy");
+      await service.recoverInterruptedValidation({...input,expected_revision:retired.revision});
+      assert.equal((await journal.verify()).head.latest_event_hash,after.head.latest_event_hash);
+      assert.equal((await git(harness.repositoryRoot,["rev-parse","HEAD"])).stdout.trim(),harness.baseHead);
+      const successor=await service.preflight({workstream_id:source.workstream_id,expected_workstream_revision:1});
+      assert.notEqual(successor.integration_candidate_id,retired.integration_candidate_id);
+      assert.equal(successor.state,"preflight_passed");
+    } finally { await harness.cleanup(); }
+  }
+});

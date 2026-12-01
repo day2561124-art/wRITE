@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   mkdtemp,
   mkdir,
+  lstat,
   readFile,
   rm,
   writeFile,
@@ -121,14 +122,59 @@ try {
   );
 
   if (process.platform === "win32") {
-    const normal = await runPowerShellProcess({
-      command: "Write-Output 'normal-powershell-ok'",
+    let normal, observedModulePath, observedCachePath;
+    const oldModulePath = process.env.PSModulePath;
+    const oldCachePath = process.env.PSModuleAnalysisCachePath;
+    const untrustedCachePath = path.join(tempRoot, "untrusted-module-cache");
+    try {
+      process.env.PSModulePath = path.join(tempRoot, "untrusted-module-path");
+      process.env.PSModuleAnalysisCachePath = untrustedCachePath;
+      normal = await runPowerShellProcess({
+        command: "Write-Output 'normal-powershell-ok'",
+        cwd: rootDir,
+        timeoutMs: 5_000,
+        spawnImpl: (file, args, options) => {
+          observedModulePath = options.env.PSModulePath;
+          observedCachePath = options.env.PSModuleAnalysisCachePath;
+          return spawn(file, args, options);
+        },
+      });
+    } finally {
+      if (oldModulePath === undefined) delete process.env.PSModulePath;
+      else process.env.PSModulePath = oldModulePath;
+      if (oldCachePath === undefined) delete process.env.PSModuleAnalysisCachePath;
+      else process.env.PSModuleAnalysisCachePath = oldCachePath;
+    }
+    assert.equal(observedModulePath, path.join(process.env.SystemRoot ?? process.env.WINDIR,
+      "System32", "WindowsPowerShell", "v1.0", "Modules"));
+    assert.equal(path.basename(observedCachePath), "ModuleAnalysisCache");
+    assert.notEqual(observedCachePath, untrustedCachePath);
+    assert.equal(path.dirname(path.dirname(observedCachePath)), os.tmpdir());
+    assert.match(path.basename(path.dirname(observedCachePath)), /^nexa-ps-module-cache-/u);
+    await assert.rejects(lstat(path.dirname(observedCachePath)), { code: "ENOENT" });
+    await assert.rejects(lstat(untrustedCachePath), { code: "ENOENT" });
+    assert.equal(normal.execution_ok, true, normal.stderr);
+    assert.equal(normal.ok, true, JSON.stringify({ execution_ok: normal.execution_ok, exit_code: normal.exit_code, timed_out: normal.timed_out, duration_ms: normal.duration_ms, stdout: normal.stdout, stderr: normal.stderr }));
+    assert.match(normal.stdout, /normal-powershell-ok/u);
+
+    const management = await runPowerShellProcess({
+      command: "param(); if ((Get-Process -Id $PID).Id -eq $PID) { Write-Output 'management-ok' } # final comment",
       cwd: rootDir,
       timeoutMs: 5_000,
     });
-    assert.equal(normal.execution_ok, true, normal.stderr);
-    assert.equal(normal.ok, true, normal.stderr);
-    assert.match(normal.stdout, /normal-powershell-ok/u);
+    assert.equal(management.ok, true, management.stderr);
+    assert.equal(management.stdout.trim(), "management-ok");
+    const explicitExit = await runPowerShellProcess({
+      command: "Write-Output 'explicit-exit'; exit 7",
+      cwd: rootDir,
+      timeoutMs: 5_000,
+    });
+    assert.equal(explicitExit.execution_ok, true, explicitExit.stderr);
+    assert.equal(explicitExit.timed_out, false);
+    assert.equal(explicitExit.exit_code, 7);
+    assert.equal(explicitExit.ok, false);
+    assert.equal(explicitExit.stdout.trim(), "explicit-exit");
+
 
     const oversized = await runPowerShellProcess({
       command: "Write-Output ('x' * 70000)",
@@ -204,6 +250,9 @@ try {
       allowed_roots: [rootDir],
     }), "utf8");
     const requestId = "c".repeat(32);
+    // Successful cold-process fixture, not a latency SLA. The separate
+    // 1s timeout regression above still tests the timeout contract.
+    const runnerCommandDeadlineMs = 30_000;
     await writeFile(
       path.join(runnerStateRoot, "requests", `${requestId}.request.json`),
       JSON.stringify({
@@ -211,24 +260,47 @@ try {
         request_id: requestId,
         command: "Write-Output 'admin-runner-path-ok'",
         cwd: rootDir,
-        timeout_ms: 5_000,
+        timeout_ms: runnerCommandDeadlineMs,
       }),
       "utf8",
     );
 
     const runnerPath = path.join(rootDir, "scripts", "mcp-powershell-admin-runner.ps1");
+    // This outer fixture deadline includes cold Windows PowerShell startup,
+    // module loading, request admission, command execution and result publication.
+    // It is separate from the bounded command deadline above.
+    const runnerFixtureDeadlineMs = 90_000;
+    const runnerStarted = Date.now();
     const runner = spawnSync(
       "powershell.exe",
       ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", runnerPath, "-ConfigPath", configPath],
-      { cwd: rootDir, encoding: "utf8", windowsHide: true, timeout: 15_000 },
+      { cwd: rootDir, encoding: "utf8", windowsHide: true, timeout: runnerFixtureDeadlineMs },
     );
-    assert.equal(runner.status, 0, runner.stderr);
+    // Keep a finite process deadline and the original success assertion. A null status
+    // alone cannot distinguish an OS spawn failure, signal, or outer timeout.
+    const runnerDiagnostic = {
+      status: runner.status,
+      signal: runner.signal,
+      error_code: runner.error?.code ?? null,
+      error_message: runner.error?.message ?? null,
+      elapsed_ms: Date.now() - runnerStarted,
+      fixture_deadline_ms: runnerFixtureDeadlineMs,
+      command_deadline_ms: runnerCommandDeadlineMs,
+      stdout: String(runner.stdout ?? "").slice(-2048),
+      stderr: String(runner.stderr ?? "").slice(-2048),
+      result_files: readdirSync(path.join(runnerStateRoot, "results")).sort(),
+      request_files: readdirSync(path.join(runnerStateRoot, "requests")).sort(),
+    };
+    assert.equal(runner.status, 0, JSON.stringify(runnerDiagnostic));
+    console.log(`Admin runner fixture wall time: ${runnerDiagnostic.elapsed_ms}ms (outer deadline ${runnerFixtureDeadlineMs}ms, command deadline ${runnerCommandDeadlineMs}ms).`);
     const runnerResult = JSON.parse(await readFile(
       path.join(runnerStateRoot, "results", `${requestId}.result.json`),
       "utf8",
     ));
-    assert.equal(runnerResult.execution_ok, true, runnerResult.stderr);
-    assert.equal(runnerResult.exit_code, 0, runnerResult.stderr);
+    const resultDiagnostic = JSON.stringify({ execution_ok: runnerResult.execution_ok, exit_code: runnerResult.exit_code, timed_out: runnerResult.timed_out, duration_ms: runnerResult.duration_ms, reason: runnerResult.reason, stdout: runnerResult.stdout, stderr: runnerResult.stderr });
+    assert.equal(runnerResult.execution_ok, true, resultDiagnostic);
+    assert.equal(runnerResult.timed_out, false, resultDiagnostic);
+    assert.equal(runnerResult.exit_code, 0, resultDiagnostic);
     assert.match(runnerResult.stdout, /admin-runner-path-ok/u);
   }
 

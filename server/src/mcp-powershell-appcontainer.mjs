@@ -105,14 +105,26 @@ async function stageNodeToolchain(target) {
 }
 
 export async function prepareAppContainerPowerShell({ context, cwd, command, timeoutMs,
-  sandbox_paths = [], sandbox_directories = [], output_paths = [], toolchain }) {
+  sandbox_paths = [], sandbox_directories = [], output_paths = [], toolchain, fixedHermeticCore = false, fixedVerificationManifest = false }) {
   if (process.platform !== "win32" || process.arch !== "x64") throw new Error("WINDOWS_APPCONTAINER_UNAVAILABLE");
   if (toolchain !== undefined && toolchain !== "node") throw new Error("INVALID_SANDBOX_TOOLCHAIN");
-  const sources = await selectedSources(context.root, sandbox_paths, sandbox_directories);
-  const outputs = selectedPaths(context.root, output_paths, 8);
+  // Internal fixed verification only: no caller-selected executable or arguments.
+  const fixedNode = fixedHermeticCore === true || fixedVerificationManifest === true;
+  if (typeof fixedHermeticCore !== "boolean" || typeof fixedVerificationManifest !== "boolean"
+    || (fixedHermeticCore && fixedVerificationManifest)
+    || (fixedNode && (toolchain !== "node" || cwd !== context.root || output_paths.length !== 0 || sandbox_directories.length !== 0))) {
+    throw new Error("INVALID_FIXED_APPCONTAINER_PLAN");
+  }
+  // The maintenance entrypoint resolves cwd with realpath. Use the same
+  // filesystem identity for the trusted workspace root (Windows temp paths
+  // can contain short-name aliases). Keep all relative-path policy checks.
+  const workspaceRoot = await realpath(context.root);
+  const canonicalCwd = await realpath(cwd);
+  const sources = await selectedSources(workspaceRoot, sandbox_paths, sandbox_directories);
+  const outputs = selectedPaths(workspaceRoot, output_paths, 8);
   if (Buffer.byteLength(JSON.stringify(outputs.map(output => output.name))) > 4096) throw new Error("SANDBOX_OUTPUT_PATH_LIMIT");
-  const relativeCwd = path.relative(context.root, cwd) || ".";
-  if (relativeCwd !== ".") relativePath(context.root, relativeCwd);
+  const relativeCwd = path.relative(workspaceRoot, canonicalCwd) || ".";
+  if (relativeCwd !== ".") relativePath(workspaceRoot, relativeCwd);
   const root = await mkdtemp(path.join(os.tmpdir(), "nexa-pi-shell-"));
   const stage = path.join(root, "stage");
   const work = path.join(stage, "work");
@@ -122,6 +134,32 @@ export async function prepareAppContainerPowerShell({ context, cwd, command, tim
   const inputManifest = [];
   const env = controlledProcessEnvironment();
   const windows = env.SystemRoot ?? env.SYSTEMROOT ?? env.WINDIR;
+  // A native runner failure is not evidence that the same-account profile
+  // guardian finished. Keep the exact staging directory until its receipt
+  // is available; never claim cleanup on an ambiguous or mismatched marker.
+  const guardianMarker = async (name) => {
+    const target = path.join(root, name);
+    const info = await lstat(target).catch(error => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+    if (!info) return null;
+    if (!info.isFile() || info.isSymbolicLink() || info.size > 128) throw new Error("APPCONTAINER_GUARDIAN_MARKER_INVALID");
+    return readFile(target, "ascii");
+  };
+  const awaitGuardianCleanup = async () => {
+    const started = await guardianMarker("profile-guardian.started");
+    if (started === null) return;
+    if (!/^(?:NexaLease|NexaPiShell)[a-f0-9]{32}$/u.test(started)) throw new Error("APPCONTAINER_GUARDIAN_MARKER_INVALID");
+    const deadline = Date.now() + 15000;
+    do {
+      const finished = await guardianMarker("profile-guardian.finished");
+      if (finished === "name=" + started + "; cleaned=True" || finished === "name=" + started + "; owned=False") return;
+      if (finished !== null && finished.length > 0) throw new Error("APPCONTAINER_GUARDIAN_MARKER_MISMATCH");
+      await new Promise(resolve => setTimeout(resolve, 100));
+    } while (Date.now() < deadline);
+    throw new Error("APPCONTAINER_PROFILE_CLEANUP_UNVERIFIED");
+  };
   const cleanup = async () => {
     const info = await lstat(root).catch(error => {
       if (error.code === "ENOENT") return null;
@@ -130,6 +168,7 @@ export async function prepareAppContainerPowerShell({ context, cwd, command, tim
     if (!info) return;
     if (path.dirname(path.resolve(root)) !== path.resolve(os.tmpdir()) || !path.basename(root).startsWith("nexa-pi-shell-")
       || !info.isDirectory() || info.isSymbolicLink()) throw new Error("SANDBOX_CLEANUP_PATH_MISMATCH");
+    await awaitGuardianCleanup();
     await rm(root, { recursive: true, force: true, maxRetries: 4 });
   };
   try {
@@ -138,7 +177,7 @@ export async function prepareAppContainerPowerShell({ context, cwd, command, tim
     await mkdir(path.join(stage, "temp"));
     let total = 0;
     for (const source of sources) {
-      const bytes = await checkedFile(source.target, context.root, fileBytes);
+      const bytes = await checkedFile(source.target, workspaceRoot, fileBytes);
       total += bytes.length;
       if (total > 8 * 1024 * 1024) throw new Error("SANDBOX_SOURCE_LIMIT");
       const target = relativePath(work, source.name).target;
@@ -153,7 +192,7 @@ export async function prepareAppContainerPowerShell({ context, cwd, command, tim
       // exact original bytes even when it wasn't copied into the guest.
       const key = entry.name.toLowerCase();
       if (!before.has(key)) {
-        try { before.set(key, hash(await checkedFile(entry.target, context.root, fileBytes))); }
+        try { before.set(key, hash(await checkedFile(entry.target, workspaceRoot, fileBytes))); }
         catch (error) { if (error.code !== "ENOENT") throw error; }
       }
     }
@@ -167,7 +206,7 @@ export async function prepareAppContainerPowerShell({ context, cwd, command, tim
     throw error;
   }
   const manifest = { input_manifest_sha256: hash(JSON.stringify(inputManifest)), input_file_count: inputManifest.length,
-    ...(toolchain ? { toolchain } : {}) };
+    ...(toolchain ? { toolchain } : {}), ...(fixedNode ? { execution_mode: "fixed_node" } : {}) };
   const run = async () => {
     const start = Date.now();
     const base = { elevated: false, command_sha256: commandHash, cwd, timeout_ms: timeoutMs,
@@ -175,8 +214,11 @@ export async function prepareAppContainerPowerShell({ context, cwd, command, tim
       stdout_truncated: false, stderr_truncated: false, isolation_mode: "appcontainer", workspace_writes: false, ...manifest };
     let facts;
     try {
-      const { stdout, stderr } = await exec(runner, [stage, relativeCwd, String(timeoutMs)],
-        { cwd: root, env, windowsHide: true, timeout: timeoutMs + 15_000, maxBuffer: 65_536 });
+      const runnerArgs = [stage, relativeCwd, String(timeoutMs)];
+      if (fixedHermeticCore) runnerArgs.push("fixed-hermetic-core");
+      if (fixedVerificationManifest) runnerArgs.push("fixed-verification-manifest");
+      const { stdout, stderr } = await exec(runner, runnerArgs,
+        { cwd: root, env, windowsHide: true, timeout: timeoutMs + 40_000, maxBuffer: 65_536 });
       if (stderr) throw new Error("APPCONTAINER_CLEANUP_UNVERIFIED");
       facts = JSON.parse(stdout);
       if (!["completed", "timeout", "stage_limit"].includes(facts.state)
