@@ -1,7 +1,7 @@
 import {pathToFileURL} from 'node:url';
 import {lstat,realpath} from 'node:fs/promises';
 import path from 'node:path';
-const readNames=new Set(['trpg.gm.get_round_context','trpg.gm.get_pending_actions','trpg.gm.get_character_context','trpg.gm.get_scenario_context','trpg.gm.get_asset_metadata','trpg.gm.get_scenario_import']);
+const readNames=new Set(['trpg.gm.get_campaign_context','trpg.gm.list_scenario_versions','trpg.gm.get_round_context','trpg.gm.get_pending_actions','trpg.gm.get_character_context','trpg.gm.get_scenario_context','trpg.gm.get_asset_metadata','trpg.gm.get_scenario_import']);
 const attachmentName='trpg.gm.stage_scenario_attachment';
 const previewName='trpg.gm.preview_scenario_publish',publishName='trpg.gm.publish_scenario';
 const writeNames=new Set([attachmentName,previewName,publishName,'trpg.gm.claim_round','trpg.gm.commit_round_result']);

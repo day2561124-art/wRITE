@@ -9,7 +9,7 @@ import {fileURLToPath} from 'node:url';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {StreamableHTTPClientTransport} from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 const root=fileURLToPath(new URL('../../',import.meta.url));
-const gmNames=['get_round_context','get_pending_actions','get_character_context','get_scenario_context','get_asset_metadata','claim_round','commit_round_result'].map(name=>'trpg.gm.'+name);
+const gmNames=['get_campaign_context','list_scenario_versions','get_round_context','get_pending_actions','get_character_context','get_scenario_context','get_asset_metadata','claim_round','commit_round_result'].map(name=>'trpg.gm.'+name);
 const files=['mcp-session-profile.mjs','mcp-http-server.mjs','mcp-http-sse-keepalive.mjs','mcp-http-identity.mjs','mcp-http-integration-control.mjs','mcp-http-stdio-adapter.mjs','mcp-runtime-diagnostics.mjs','mcp-runtime-readiness.mjs','mcp-request-tracing.mjs','pi-durable-worker-supervisor.mjs','pi-durable-worker-protocol.mjs','mcp-workspace-snapshot-authority.mjs','mcp-workspace-snapshot-authority-ipc.mjs','mcp-workspace-change-clock.mjs','mcp-workspace-change-clock-provider.mjs','git-status-porcelain.mjs','world-simulation-prepared-turn-ephemeral-broker.mjs', 'world-simulation-formal-goal-plan-intent-contract.mjs', 'world-simulation-post-encoding-claim-continuation-service.mjs', 'world-simulation-private-retrieval-authority-service.mjs','world-simulation-prepared-turn-broker-ipc.mjs','world-simulation-formal-experiential-deliberation-contract.mjs','canonical-json-hash-service.mjs','process-control.mjs','file-transactions.mjs','project-paths.mjs'];
 async function fixture(){
  const parent=path.join(root,'tests','.tmp');await mkdir(parent,{recursive:true});const directory=await mkdtemp(path.join(parent,'trpg-gm-parent-'));let child;const clients=[];
@@ -39,7 +39,7 @@ let gm=false;const names=${JSON.stringify(gmNames)};for await(const line of read
 test('GM-only child tool lists do not acquire parent engineering actions; parent calls are denied before effects and stay denied across forged purpose changes',async()=>{
  const f=await fixture();try{
   const gm=await f.connect();const first=await gm.callTool({name:gmNames[0],arguments:{}});assert.ok(!first.isError);const pid=JSON.parse(first.content[0].text).child_pid;
-  assert.deepEqual((await gm.listTools()).tools.map(t=>t.name),gmNames,'GM tools/list must contain exactly seven game tools');
+  assert.deepEqual((await gm.listTools()).tools.map(t=>t.name),gmNames,'GM tools/list must preserve the exact child GM catalog');
   for(const name of ['dev_mcp_reload','dev_workspace_integrate'])for(const meta of [{},{workbench_purpose:'WORKBENCH'},{reconciliation_key:'synthetic-gm-parent-denial-001'}]){
    await assert.rejects(gm.callTool({name,arguments:name==='dev_mcp_reload'?{}:{integration_candidate_id:'dev_integration_20260902-120000_123456789abc',expected_revision:1},_meta:meta}),/GM_CONNECTION_TOOL_DENIED/);
   }
