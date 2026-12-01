@@ -43,6 +43,26 @@ function publicPacket(identity, view) {
   };
 }
 
+const boundedText = (value, maximum = 600) => typeof value === "string" && value.trim()
+  && [...value.trim()].length <= maximum;
+function validateDecisionShape(stage, item) {
+  if (stage === "listener_understanding") {
+    requireReplay(boundedText(item.heard_surface) && boundedText(item.interpreted_content)
+      && (item.interpreted_interaction_function == null || boundedText(item.interpreted_interaction_function, 240))
+      && typeof item.speech_content_intelligible === "boolean"
+      && typeof item.understanding_attested === "boolean");
+  } else if (stage === "listener_social_interpretation") {
+    requireReplay(["affiliative", "adverse", "ambiguous", "no_interpretation"].includes(item.interpretation_kind)
+      && (item.interpretation_kind === "no_interpretation" ? item.social_meaning == null : boundedText(item.social_meaning)));
+  } else {
+    requireReplay(["affiliative", "adverse", "ambivalent", "uncertain", "no_appraisal"].includes(item.appraisal_kind)
+      && (item.appraisal_kind === "no_appraisal" ? Object.keys(item).length === 2
+        : boundedText(item.concern, 300) && boundedText(item.interpretation)
+          && ["expected", "unexpected", "uncertain"].includes(item.expectedness)
+          && ["meaningful", "minor", "uncertain"].includes(item.significance)));
+  }
+}
+
 export function bindWorldPreActionDecisionResponse(request, reply) {
   requireReplay(object(request?.identity) && request.identity.version === version
     && object(request.character_input) && object(reply)
@@ -60,6 +80,7 @@ export function bindWorldPreActionDecisionResponse(request, reply) {
   for (const item of reply.preaction_decisions) {
     requireReplay(object(item) && Object.keys(item).every(key => task.keys.includes(key))
       && refs.has(item[task.ref]) && !seen.has(item[task.ref]));
+    validateDecisionShape(stage, item);
     seen.add(item[task.ref]);
   }
   const response = clone(reply.preaction_decisions);
