@@ -374,7 +374,10 @@ internal static class PowerShellAppContainer {
         uint timeout;
         if ((args.Length != 3 && args.Length != 4) || !UInt32.TryParse(args[2], out timeout) || timeout < 1000 || timeout > 120000) return 64;
         bool fixedHermeticCore = args.Length == 4;
-        if (fixedHermeticCore && ((args[3] != "fixed-hermetic-core" && args[3] != "fixed-verification-manifest") || args[1] != ".")) return 64;
+        if (fixedHermeticCore && ((args[3] != "fixed-hermetic-core" && args[3] != "fixed-verification-manifest"
+            && args[3] != "fixed-multi-project-core" && args[3] != "fixed-multi-project-git"
+            && args[3] != "fixed-jfix-core" && args[3] != "fixed-jfix-git") || args[1] != ".")) return 64;
+        bool fixedGit = fixedHermeticCore && (args[3] == "fixed-multi-project-git" || args[3] == "fixed-jfix-git");
         string root = Path.GetFullPath(args[0]);
         string work = Path.Combine(root, "work");
         string tools = Path.Combine(Directory.GetParent(root).FullName, "tools");
@@ -391,8 +394,17 @@ internal static class PowerShellAppContainer {
         string psHome = Path.Combine(system, @"WindowsPowerShell\v1.0");
         string executable = fixedHermeticCore ? Path.Combine(tools, "node.exe") : Path.Combine(psHome, "powershell.exe");
         string fixedEntrypoint = Path.Combine(work, fixedHermeticCore && args[3] == "fixed-verification-manifest"
-            ? @"tests\mcp\mcp-verification-manifest.test.mjs" : @"tests\tools\mcp-hermetic-core.test.mjs");
+            ? @"tests\mcp\mcp-verification-manifest.test.mjs"
+            : fixedHermeticCore && args[3] == "fixed-multi-project-core"
+            ? @"tests\tools\nexa-multi-project-core.test.mjs"
+            : fixedHermeticCore && args[3] == "fixed-jfix-core" ? @"tests\tools\nexa-jfix-core.test.mjs"
+            : fixedHermeticCore && args[3] == "fixed-jfix-git" ? @"tests\tools\nexa-jfix-git.test.mjs"
+            : fixedGit ? @"tests\tools\nexa-multi-project-git.test.mjs" : @"tests\tools\mcp-hermetic-core.test.mjs");
         if (fixedHermeticCore && (!File.Exists(executable) || !File.Exists(fixedEntrypoint))) return 64;
+        string gitRoot = Path.Combine(tools, "reviewed-git");
+        string gitExe = Path.Combine(gitRoot, @"cmd\git.exe");
+        string gitBin = Path.Combine(gitRoot, @"mingw64\bin");
+        if (fixedGit && (!File.Exists(gitExe) || !File.Exists(Path.Combine(gitBin,"git.exe")))) return 64;
         IntPtr sid = IntPtr.Zero, attrs = IntPtr.Zero, security = IntPtr.Zero, env = IntPtr.Zero, handles = IntPtr.Zero;
         IntPtr job = IntPtr.Zero, token = IntPtr.Zero, stdoutRead = IntPtr.Zero, stdoutWrite = IntPtr.Zero;
         IntPtr stderrRead = IntPtr.Zero, stderrWrite = IntPtr.Zero, stdinRead = IntPtr.Zero, stdinWrite = IntPtr.Zero;
@@ -451,7 +463,12 @@ internal static class PowerShellAppContainer {
                 + (hasTools ? "\0NEXA_SANDBOX_TOOLCHAIN=" + tools : "") + "\0NEXA_SANDBOX_WORK=" + work
                 + (hasTools ? "\0NODE_OPTIONS=--preserve-symlinks --preserve-symlinks-main" : "")
                 + "\0NPM_CONFIG_AUDIT=false\0NPM_CONFIG_CACHE=" + Path.Combine(scratch, "npm-cache") + "\0NPM_CONFIG_FUND=false\0NPM_CONFIG_OFFLINE=true"
-                + "\0PATH=" + system + ";" + psHome + (hasTools ? ";" + tools : "") + "\0PATHEXT=.COM;.EXE;.BAT;.CMD\0PSModulePath=" + Path.Combine(psHome, "Modules")
+                + (fixedGit ? "\0NEXA_REVIEWED_GIT_EXECUTABLE=" + gitExe
+                    + "\0GIT_CONFIG_NOSYSTEM=1\0GIT_CONFIG_GLOBAL=" + Path.Combine(scratch,"git-empty-global")
+                    + "\0GIT_CONFIG_SYSTEM=" + Path.Combine(scratch,"git-empty-system")
+                    + "\0GIT_TERMINAL_PROMPT=0\0GIT_ALLOW_PROTOCOL=file\0GIT_OPTIONAL_LOCKS=0\0HOME=" + scratch : "")
+                + "\0PATH=" + (fixedGit ? Path.Combine(gitRoot,"cmd") + ";" + gitBin + ";" : "")
+                + system + ";" + psHome + (hasTools ? ";" + tools : "") + "\0PATHEXT=.COM;.EXE;.BAT;.CMD\0PSModulePath=" + Path.Combine(psHome, "Modules")
                 + "\0SystemDrive=" + Path.GetPathRoot(windows).TrimEnd('\\') + "\0SystemRoot=" + windows
                 + "\0TEMP=" + scratch + "\0TMP=" + scratch + "\0USERPROFILE=" + scratch + "\0WINDIR=" + windows + "\0\0");
             const string loader = "$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; "

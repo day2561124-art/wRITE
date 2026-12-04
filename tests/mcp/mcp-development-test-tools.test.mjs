@@ -293,6 +293,10 @@ try {
     "mcp_pi_postseal",
     "mcp_hermetic_core",
     "mcp_hermetic_manifest",
+    "mcp_multi_project_core",
+    "mcp_multi_project_git",
+    "mcp_jfix_core",
+    "mcp_jfix_git",
     "mcp_core",
     "mcp_infrastructure",
     "mcp_reliability",
@@ -312,6 +316,14 @@ try {
   assert.equal(mapping.mcp_hermetic_core.timeout_ms, 120_000);
   assert.deepEqual(mapping.mcp_hermetic_manifest.argv, ["tests/mcp/mcp-verification-manifest.test.mjs"]);
   assert.equal(mapping.mcp_hermetic_manifest.timeout_ms, 120_000);
+  assert.deepEqual(mapping.mcp_multi_project_core.argv, ["tests/tools/nexa-multi-project-core.test.mjs"]);
+  assert.equal(mapping.mcp_multi_project_core.timeout_ms, 120_000);
+  assert.deepEqual(mapping.mcp_multi_project_git.argv, ["tests/tools/nexa-multi-project-git.test.mjs"]);
+  assert.equal(mapping.mcp_multi_project_git.timeout_ms, 120_000);
+  assert.deepEqual(mapping.mcp_jfix_core.argv, ["tests/tools/nexa-jfix-core.test.mjs"]);
+  assert.equal(mapping.mcp_jfix_core.timeout_ms, 120_000);
+  assert.deepEqual(mapping.mcp_jfix_git.argv, ["tests/tools/nexa-jfix-git.test.mjs"]);
+  assert.equal(mapping.mcp_jfix_git.timeout_ms, 120_000);
   assert.deepEqual(mapping.mcp_infrastructure.argv, ["tests/tools/mcp-infrastructure.test.mjs"]);
   assert.deepEqual(mapping.mcp_reliability.argv, ["tests/tools/mcp-reliability.test.mjs"]);
   assert.deepEqual(mapping.mcp_tunnel.argv, ["tests/mcp-tunnel-launcher.test.mjs"]);
@@ -2049,12 +2061,12 @@ try {
     {
       id: "dev-test-injection-semicolon",
       arguments: { suite: "mcp; whoami" },
-      expected: "suite must be one of: mcp, mcp_core, mcp_pi_postseal, mcp_hermetic_core, mcp_hermetic_manifest, mcp_infrastructure, mcp_reliability, mcp_tunnel, affected, communication, world_simulation, cognition, memory_retrieval, all.",
+      expected: "suite must be one of: mcp, mcp_core, mcp_pi_postseal, mcp_hermetic_core, mcp_hermetic_manifest, mcp_multi_project_core, mcp_multi_project_git, mcp_jfix_core, mcp_jfix_git, mcp_infrastructure, mcp_reliability, mcp_tunnel, affected, communication, world_simulation, cognition, memory_retrieval, all.",
     },
     {
       id: "dev-test-injection-powershell",
       arguments: { suite: "mcp && powershell -NoProfile" },
-      expected: "suite must be one of: mcp, mcp_core, mcp_pi_postseal, mcp_hermetic_core, mcp_hermetic_manifest, mcp_infrastructure, mcp_reliability, mcp_tunnel, affected, communication, world_simulation, cognition, memory_retrieval, all.",
+      expected: "suite must be one of: mcp, mcp_core, mcp_pi_postseal, mcp_hermetic_core, mcp_hermetic_manifest, mcp_multi_project_core, mcp_multi_project_git, mcp_jfix_core, mcp_jfix_git, mcp_infrastructure, mcp_reliability, mcp_tunnel, affected, communication, world_simulation, cognition, memory_retrieval, all.",
     },
     {
       id: "dev-test-unknown-command",

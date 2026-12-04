@@ -2757,6 +2757,13 @@ function verifiedMcpTestResult(events,started,terminal) {
           });
         }
       };
+      const checkpointFailure = context.tool_name === "dev_workspace_create_checkpoint";
+      // The adapter consumes only a freshly verified server-side snapshot.
+      const recordCheckpointFailureHere = async (verification, errorOrResult) => {
+        const { recordCheckpointFailure } = await import("./nexa-checkpoint-failure-adapter.mjs");
+        return recordCheckpointFailure({events:verification.events, parentOperationId:admission.operation_id,
+          fail, isolationRejected:isJournalIsolationFailure(errorOrResult)});
+      };
       try {
         value = await callback();
       } catch (error) {
@@ -2770,6 +2777,10 @@ function verifiedMcpTestResult(events,started,terminal) {
         if (shell) {
           await recordFailure((isPowerShellPreDispatchFailure(error, admission) || isJournalIsolationFailure(error))
             && !childStarts(verification.events).length);
+          throw error;
+        }
+        if (checkpointFailure) {
+          await recordCheckpointFailureHere(verification, error);
           throw error;
         }
         const beforeChild = ["dev_create_file", "dev_apply_patch"].includes(context.tool_name) && !verification.events.some(event =>
@@ -2789,6 +2800,9 @@ function verifiedMcpTestResult(events,started,terminal) {
       if (value?.isError === true || (!completedCommandObservation && (payload?.ok === false || payload?.execution_ok === false))) {
         const verification = await verify();
         const children = childStarts(verification.events);
+        if (checkpointFailure) {
+          await recordCheckpointFailureHere(verification, value);
+        } else {
         const childWitness = shell && witnessedNoEffectChild(verification.events, children);
         const isolationRejected = children.length === 0 && isJournalIsolationFailure(value);
         const noEffect = isolationRejected || (shell ? childWitness || children.length === 0 && isPowerShellPreDispatchFailure(value, admission)
@@ -2798,6 +2812,7 @@ function verifiedMcpTestResult(events,started,terminal) {
           event.operation_id === child.operation_id && terminalStageSet.has(event.stage)
           && ["failed_no_effect", "no_effect_observed"].includes(event.result?.outcome))));
         await recordFailure(noEffect, childWitness);
+        }
       } else {
         const verification = await verify();
         const children = verification.events.filter((event) => event.parent_operation_id === admission.operation_id
@@ -2807,7 +2822,19 @@ function verifiedMcpTestResult(events,started,terminal) {
             && terminalStageSet.has(event.stage));
           return !terminal || terminal.result?.reconciliation_required === true || terminal.result?.outcome === "ambiguous_effect";
         });
-        if (uncertain) {
+        // A failed/no-effect child must not be converted to a successful
+        // outer checkpoint receipt merely because the callback returned JSON.
+        const checkpointSuccess = !checkpointFailure || (children.length === 1 &&
+          children[0].operation_type === "checkpoint_create" &&
+          children[0].tool_name === context.tool_name &&
+          checkpointIdPattern.test(payload.checkpoint_id ?? "") &&
+          children[0].result?.checkpoint_id === payload.checkpoint_id &&
+          verification.events.some(event => event.operation_id === children[0].operation_id &&
+            event.stage === "operation_completed" &&
+            event.result?.checkpoint_id === payload.checkpoint_id &&
+            event.result?.registry_reconciliation_required !== true &&
+            event.links?.some(link => link.relation === "produced" && link.checkpoint_id === payload.checkpoint_id)));
+        if (uncertain || !checkpointSuccess) {
           await fail(admission.operation_id, { result: { outcome: "ambiguous_effect", reconciliation_required: true } });
           throw new Error("RECONCILIATION_RECOVERY_REQUIRED");
         }

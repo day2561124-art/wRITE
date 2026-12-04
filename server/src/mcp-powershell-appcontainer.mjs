@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFile, lstat, mkdir, mkdtemp, opendir, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { copyFile, lstat, mkdir, mkdtemp, opendir, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -104,15 +104,44 @@ async function stageNodeToolchain(target) {
   await writeFile(path.join(target, "npm.cmd"), '@"%~dp0node.exe" "%~dp0npm\\bin\\npm-cli.js" %*\r\n', { flag: "wx" });
 }
 
+// Internal runner selection only. Do not expose reviewedGit or fixed mode
+// flags via the PowerShell capability schema. Release configuration owns the
+// approved manifest and source directory; workspace content cannot select them.
+export function fixedMultiProjectRunnerOptions({fixedMultiProjectCore=false,fixedMultiProjectGit=false,
+  fixedHermeticCore=false,fixedVerificationManifest=false,fixedJfixCore=false,fixedJfixGit=false,toolchain,reviewedGit}={}) {
+  const flags=[fixedMultiProjectCore,fixedMultiProjectGit,fixedHermeticCore,fixedVerificationManifest,fixedJfixCore,fixedJfixGit];
+  const git=fixedMultiProjectGit||fixedJfixGit;
+  if(flags.some(x=>typeof x!=="boolean")||flags.filter(Boolean).length>1)
+    throw new Error("INVALID_FIXED_APPCONTAINER_PLAN");
+  if (git) {
+    if(toolchain!=="node+reviewed_git"||!reviewedGit||
+      typeof reviewedGit.sourceRoot!=="string"||!path.isAbsolute(reviewedGit.sourceRoot)||
+      !Buffer.isBuffer(reviewedGit.manifestBytes)||
+      !/^[a-f0-9]{64}$/u.test(reviewedGit.approvedManifestSha256??""))
+      throw new Error("REVIEWED_GIT_CONFIGURATION_REQUIRED");
+  } else if (reviewedGit!==undefined||toolchain==="node+reviewed_git") {
+    throw new Error("INVALID_SANDBOX_TOOLCHAIN");
+  }
+  if(toolchain!==undefined&&toolchain!=="node"&&toolchain!=="node+reviewed_git")
+    throw new Error("INVALID_SANDBOX_TOOLCHAIN");
+  if(flags.some(Boolean)&&!git&&toolchain!=="node")throw new Error("INVALID_FIXED_APPCONTAINER_PLAN");
+  return Object.freeze({
+    fixedNode:flags.some(Boolean),git,
+    runnerMode:fixedMultiProjectCore?"fixed-multi-project-core":fixedMultiProjectGit?"fixed-multi-project-git":
+      fixedJfixCore?"fixed-jfix-core":fixedJfixGit?"fixed-jfix-git":
+      fixedHermeticCore?"fixed-hermetic-core":fixedVerificationManifest?"fixed-verification-manifest":null,
+    executionMode:git?"fixed_node_git":"fixed_node",
+  });
+}
+
 export async function prepareAppContainerPowerShell({ context, cwd, command, timeoutMs,
-  sandbox_paths = [], sandbox_directories = [], output_paths = [], toolchain, fixedHermeticCore = false, fixedVerificationManifest = false }) {
+  sandbox_paths = [], sandbox_directories = [], output_paths = [], toolchain, fixedHermeticCore = false, fixedVerificationManifest = false,
+  fixedMultiProjectCore=false,fixedMultiProjectGit=false,fixedJfixCore=false,fixedJfixGit=false,reviewedGit }) {
   if (process.platform !== "win32" || process.arch !== "x64") throw new Error("WINDOWS_APPCONTAINER_UNAVAILABLE");
-  if (toolchain !== undefined && toolchain !== "node") throw new Error("INVALID_SANDBOX_TOOLCHAIN");
-  // Internal fixed verification only: no caller-selected executable or arguments.
-  const fixedNode = fixedHermeticCore === true || fixedVerificationManifest === true;
-  if (typeof fixedHermeticCore !== "boolean" || typeof fixedVerificationManifest !== "boolean"
-    || (fixedHermeticCore && fixedVerificationManifest)
-    || (fixedNode && (toolchain !== "node" || cwd !== context.root || output_paths.length !== 0 || sandbox_directories.length !== 0))) {
+  const runnerOptions=fixedMultiProjectRunnerOptions({fixedHermeticCore,fixedVerificationManifest,
+    fixedMultiProjectCore,fixedMultiProjectGit,fixedJfixCore,fixedJfixGit,toolchain,reviewedGit});
+  const fixedNode=runnerOptions.fixedNode;
+  if (fixedNode && (cwd !== context.root || output_paths.length !== 0 || sandbox_directories.length !== 0)) {
     throw new Error("INVALID_FIXED_APPCONTAINER_PLAN");
   }
   // The maintenance entrypoint resolves cwd with realpath. Use the same
@@ -132,6 +161,7 @@ export async function prepareAppContainerPowerShell({ context, cwd, command, tim
   const commandHash = hash(command);
   const before = new Map();
   const inputManifest = [];
+  let gitEvidence;
   const env = controlledProcessEnvironment();
   const windows = env.SystemRoot ?? env.SYSTEMROOT ?? env.WINDIR;
   // A native runner failure is not evidence that the same-account profile
@@ -197,7 +227,19 @@ export async function prepareAppContainerPowerShell({ context, cwd, command, tim
       }
     }
     await writeFile(path.join(stage, "command.txt"), command, { flag: "wx" });
-    if (toolchain === "node") await stageNodeToolchain(path.join(root, "tools"));
+    if (toolchain === "node" || runnerOptions.git) await stageNodeToolchain(path.join(root, "tools"));
+    if (runnerOptions.git) {
+      // Load only the release-owned module. Do not import from staged work.
+      const {stageReviewedGitToolchain}=await import("./nexa-reviewed-git-toolchain.mjs");
+      const tools=path.join(root,"tools");
+      const staged=await stageReviewedGitToolchain({sourceRoot:reviewedGit.sourceRoot,
+        manifestBytes:reviewedGit.manifestBytes,approvedManifestSha256:reviewedGit.approvedManifestSha256,
+        stageParent:tools});
+      const gitRoot=path.join(tools,"reviewed-git");
+      await rename(staged.root,gitRoot);
+      gitEvidence=Object.freeze({git_toolchain_manifest_sha256:staged.manifest_sha256,
+        git_toolchain_version:staged.version,git_toolchain_file_count:staged.file_count});
+    }
     const compiler = path.join(windows, "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe");
     await exec(compiler, ["/nologo", "/target:exe", "/platform:x64", `/out:${runner}`, runnerSource],
       { cwd: root, env, windowsHide: true, timeout: 30_000, maxBuffer: 65_536 });
@@ -206,7 +248,9 @@ export async function prepareAppContainerPowerShell({ context, cwd, command, tim
     throw error;
   }
   const manifest = { input_manifest_sha256: hash(JSON.stringify(inputManifest)), input_file_count: inputManifest.length,
-    ...(toolchain ? { toolchain } : {}), ...(fixedNode ? { execution_mode: "fixed_node" } : {}) };
+    ...(toolchain ? { toolchain } : {}), ...(fixedNode ? { execution_mode: runnerOptions.executionMode } : {}),
+    ...((fixedMultiProjectCore||fixedMultiProjectGit||fixedJfixCore||fixedJfixGit)?{runner_mode:runnerOptions.runnerMode}:{}),
+    ...gitEvidence };
   const run = async () => {
     const start = Date.now();
     const base = { elevated: false, command_sha256: commandHash, cwd, timeout_ms: timeoutMs,
@@ -215,8 +259,7 @@ export async function prepareAppContainerPowerShell({ context, cwd, command, tim
     let facts;
     try {
       const runnerArgs = [stage, relativeCwd, String(timeoutMs)];
-      if (fixedHermeticCore) runnerArgs.push("fixed-hermetic-core");
-      if (fixedVerificationManifest) runnerArgs.push("fixed-verification-manifest");
+      if (runnerOptions.runnerMode) runnerArgs.push(runnerOptions.runnerMode);
       const { stdout, stderr } = await exec(runner, runnerArgs,
         { cwd: root, env, windowsHide: true, timeout: timeoutMs + 40_000, maxBuffer: 65_536 });
       if (stderr) throw new Error("APPCONTAINER_CLEANUP_UNVERIFIED");
