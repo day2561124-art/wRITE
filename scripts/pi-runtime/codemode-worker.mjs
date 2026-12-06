@@ -38,7 +38,7 @@ process.on("message", async (message) => {
     sandbox = new CodemodeSandbox({
       timeoutMs: message.timeoutMs,
       memoryLimitBytes: 32 * 1024 * 1024,
-      tools: ["dev_read_file", "dev_list_directory"].map((name) => ({
+      tools: ["dev_read_file", "dev_read_file_range", "dev_list_directory"].map((name) => ({
         name,
         description: "Read-only Workbench tool; workspace is bound by the host.",
         execute: (args) => callHost(name, args),

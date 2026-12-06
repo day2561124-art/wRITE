@@ -275,7 +275,7 @@ internal static class PowerShellAppContainer {
                 var owner = pipe.GetAccessControl().GetOwner(typeof(SecurityIdentifier));
                 if (!owner.Equals(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null)))
                     throw new InvalidOperationException("Unexpected station provider identity");
-                pipe.WriteByte(65); pipe.Flush();
+                WriteCommand(65);
                 Id=Encoding.ASCII.GetString(ReadExact(32));
                 Guid parsed;
                 if (!Guid.TryParseExact(Id,"N",out parsed) || parsed.ToString("N")!=Id)
@@ -285,8 +285,19 @@ internal static class PowerShellAppContainer {
                 throw;
             }
         }
+        private void WriteCommand(byte command) {
+            // The pipe was opened for asynchronous I/O and carries unbuffered
+            // one-byte commands. Only the provider's response certifies success.
+            byte[] data = new byte[] { command };
+            var pending = pipe.BeginWrite(data, 0, data.Length, null, null);
+            using (var wait = pending.AsyncWaitHandle) {
+                if (!wait.WaitOne(5000))
+                    throw new TimeoutException("Station lease command write timeout");
+                pipe.EndWrite(pending);
+            }
+        }
         internal void Release() {
-            pipe.WriteByte(82); pipe.Flush();
+            WriteCommand(82);
             if (ReadExact(1)[0]!=75) throw new InvalidOperationException("Station lease cleanup unacknowledged");
         }
         public void Dispose() { if(pipe!=null) { pipe.Dispose(); pipe=null; } }
@@ -344,7 +355,27 @@ internal static class PowerShellAppContainer {
         }
     }
 
+    // A guest can hold filesystem operations open; the monitor must not
+    // lose its independent deadline while checking the staging tree.
     private static bool WithinStageBudget(string root) {
+        bool within = false;
+        var scan = new Thread(() => {
+            try { within = ScanStageBudget(root); }
+            catch (Exception) { within = false; }
+        });
+        scan.IsBackground = true;
+        scan.Start();
+        if (!scan.Join(2000)) {
+            // The caller takes the existing fail-closed stage_limit path,
+            // terminates its Job and never publishes successful guest output.
+            // The background reader owns no Job or profile cleanup handles.
+            Console.Error.WriteLine("Stage budget scan deadline exceeded");
+            return false;
+        }
+        return within;
+    }
+
+    private static bool ScanStageBudget(string root) {
         var remaining = new System.Collections.Generic.Stack<string>();
         remaining.Push(root);
         long bytes = 0;
@@ -403,8 +434,12 @@ internal static class PowerShellAppContainer {
         if (fixedHermeticCore && (!File.Exists(executable) || !File.Exists(fixedEntrypoint))) return 64;
         string gitRoot = Path.Combine(tools, "reviewed-git");
         string gitExe = Path.Combine(gitRoot, @"cmd\git.exe");
-        string gitBin = Path.Combine(gitRoot, @"mingw64\bin");
-        if (fixedGit && (!File.Exists(gitExe) || !File.Exists(Path.Combine(gitBin,"git.exe")))) return 64;
+        string mingwBin = Path.Combine(gitRoot, @"mingw64\bin");
+        string ucrtBin = Path.Combine(gitRoot, @"ucrt64\bin");
+        bool hasMingw = fixedGit && File.Exists(Path.Combine(mingwBin, "git.exe"));
+        bool hasUcrt = fixedGit && File.Exists(Path.Combine(ucrtBin, "git.exe"));
+        if (fixedGit && (!File.Exists(gitExe) || hasMingw == hasUcrt)) return 64;
+        string gitBin = hasUcrt ? ucrtBin : mingwBin;
         IntPtr sid = IntPtr.Zero, attrs = IntPtr.Zero, security = IntPtr.Zero, env = IntPtr.Zero, handles = IntPtr.Zero;
         IntPtr job = IntPtr.Zero, token = IntPtr.Zero, stdoutRead = IntPtr.Zero, stdoutWrite = IntPtr.Zero;
         IntPtr stderrRead = IntPtr.Zero, stderrWrite = IntPtr.Zero, stdinRead = IntPtr.Zero, stdinWrite = IntPtr.Zero;
@@ -458,6 +493,11 @@ internal static class PowerShellAppContainer {
                 Desktop = requiresStationLease ? "NexaLeaseStation" + lease.Id + @"\NexaLeaseDesktop" : null,
                 StdIn = stdinRead, StdOut = stdoutWrite, StdErr = stderrWrite }, Attributes = attrs };
             string scratch = Path.Combine(root, "temp");
+            // Windows redirects direct AppContainer launches to a package-specific temp path.
+            // Prepare that directory inside this job's freshly staged, SID-scoped scratch tree.
+            if (fixedHermeticCore) {
+                Directory.CreateDirectory(Path.Combine(scratch, "Packages", name.ToLowerInvariant(), "AC", "Temp"));
+            }
             env = Marshal.StringToHGlobalUni("COMSPEC=" + Path.Combine(system, "cmd.exe") + "\0LOCALAPPDATA=" + scratch
                 + "\0NEXA_SANDBOX_CWD=" + args[1] + "\0NEXA_SANDBOX_SCRIPT=" + Path.Combine(root, "command.txt")
                 + (hasTools ? "\0NEXA_SANDBOX_TOOLCHAIN=" + tools : "") + "\0NEXA_SANDBOX_WORK=" + work

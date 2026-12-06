@@ -21,13 +21,20 @@ function bytes(value) {
 }
 function validateCall(name, args) {
   if (!plainObject(args) || bytes(args) > PI_READ_ONLY_LIMITS.argumentBytes) throw new Error("invalid_arguments");
-  const fields = name === "dev_read_file" ? ["path", "maxBytes"]
+  const ranged = name === "dev_read_file_range";
+  const read = name === "dev_read_file" || ranged;
+  const fields = ranged ? ["path", "startLine", "maxBytes"]
+    : read ? ["path", "maxBytes"]
     : name === "dev_list_directory" ? ["path", "maxEntries"] : null;
   if (!fields) throw new Error("tool_not_allowed");
   if (Object.keys(args).some((key) => !fields.includes(key))) throw new Error("invalid_arguments");
   if (typeof args.path !== "string" || !args.path.trim() || args.path.length > 1024) throw new Error("invalid_arguments");
-  const field = name === "dev_read_file" ? "maxBytes" : "maxEntries";
-  const maximum = name === "dev_read_file" ? 8192 : 50;
+  if (ranged && args.startLine !== undefined &&
+      (!Number.isSafeInteger(args.startLine) || args.startLine < 1 || args.startLine > 10000000)) {
+    throw new Error("invalid_arguments");
+  }
+  const field = read ? "maxBytes" : "maxEntries";
+  const maximum = read ? 8192 : 50;
   if (args[field] !== undefined && (!Number.isInteger(args[field]) || args[field] < 1 || args[field] > maximum)) {
     throw new Error("invalid_arguments");
   }

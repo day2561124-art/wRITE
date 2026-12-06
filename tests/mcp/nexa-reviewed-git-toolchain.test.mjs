@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {createHash} from "node:crypto";
-import {mkdtemp,mkdir,realpath,writeFile,readFile,readdir,rm,symlink,link} from "node:fs/promises";
+import {mkdtemp,mkdir,realpath,writeFile,readFile,readdir,rm,symlink,link,unlink,rmdir} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import path from "node:path";
 import {parseReviewedGitManifest,stageReviewedGitToolchain} from "../../server/src/nexa-reviewed-git-toolchain.mjs";
@@ -34,6 +34,33 @@ test("exact reviewed binary files staged into fresh directory, no extra source f
   for(const [name,bytes] of f.content)assert.deepEqual(await readFile(path.join(result.root,...name.split("/"))),bytes);
   await assert.rejects(readFile(path.join(result.root,"unreviewed.exe")),{code:"ENOENT"});
   assert.ok(Object.isFrozen(result));
+});
+test("UCRT64 layout stages only exact approved files; mixed or absent runtime rejected",async t=>{
+  const f=await fixture(t);
+  const records=f.manifest.files.map(record=>({...record,path:record.path.replace(/^mingw64\//u,"ucrt64/")}));
+  const licensePath="ucrt64/share/licenses/libstdc++/COPYING.RUNTIME";
+  const license=Buffer.from("fixture license");
+  const licenseTarget=path.join(f.sourceRoot,...licensePath.split("/"));
+  await mkdir(path.dirname(licenseTarget),{recursive:true});await writeFile(licenseTarget,license);
+  records.push(file(licensePath,license));
+  const manifest={...f.manifest,version:"git version 2.56.1.windows.1",files:records};
+  const approved=pin(manifest);
+  for(const [name,bytes] of f.content){
+    if(!name.startsWith("mingw64/"))continue;
+    const dest=path.join(f.sourceRoot,...name.replace(/^mingw64\//u,"ucrt64/").split("/"));
+    await mkdir(path.dirname(dest),{recursive:true});await writeFile(dest,bytes);
+  }
+  const staged=await stageReviewedGitToolchain({...f.options,...approved});
+  assert.equal(staged.file_count,4);
+  assert.deepEqual(await readFile(path.join(staged.root,...licensePath.split("/"))),license);
+  assert.equal(staged.entrypoint,path.join(staged.root,"cmd","git.exe"));
+  assert.deepEqual(await readFile(path.join(staged.root,"ucrt64","bin","git.exe")),f.content.get("mingw64/bin/git.exe"));
+  await assert.rejects(readFile(path.join(staged.root,"mingw64","bin","git.exe")),{code:"ENOENT"});
+  const mixed=pin({...manifest,files:[...records,f.manifest.files.find(x=>x.path==="mingw64/bin/git.exe")]});
+  assert.throws(()=>parseReviewedGitManifest(mixed.manifestBytes,mixed.approvedManifestSha256),error("GIT_TOOLCHAIN_RUNTIME_AMBIGUOUS"));
+  const missing=pin({...manifest,files:records.filter(x=>x.path!=="ucrt64/bin/git.exe")});
+  assert.throws(()=>parseReviewedGitManifest(missing.manifestBytes,missing.approvedManifestSha256),error("GIT_TOOLCHAIN_ENTRYPOINT_MISSING"));
+  await assert.rejects(stageReviewedGitToolchain({...f.options,manifestBytes:approved.manifestBytes}),error("GIT_TOOLCHAIN_MANIFEST_UNAPPROVED"));
 });
 test("unapproved manifest rejected before staging",async t=>{
   const f=await fixture(t);
@@ -78,8 +105,13 @@ test("redirected source directory and overlapping roots rejected",async t=>{
   const old=path.join(f.sourceRoot,"cmd");
   await rm(old,{recursive:true,force:true});
   await symlink(f.stageParent,old,process.platform==="win32"?"junction":"dir");
-  await assert.rejects(stageReviewedGitToolchain(f.options),error("GIT_TOOLCHAIN_UNSAFE_DIRECTORY"));
-  assert.deepEqual(await readdir(f.stageParent),[]);
+  try {
+    await assert.rejects(stageReviewedGitToolchain(f.options),error("GIT_TOOLCHAIN_UNSAFE_DIRECTORY"));
+    assert.deepEqual(await readdir(f.stageParent),[]);
+  } finally {
+    if(process.platform==="win32") await rmdir(old);
+    else await unlink(old);
+  }
 });
 test("concurrent staging yields disjoint exact copies",async t=>{
   const f=await fixture(t);

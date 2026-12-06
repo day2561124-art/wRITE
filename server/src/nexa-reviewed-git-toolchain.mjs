@@ -20,7 +20,7 @@ function exact(o,keys) {
 function safeName(name) {
   if(typeof name!=="string"||name.length>240||!name.length)return false;
   return name.split("/").every(part=>part.length<=100&&
-    /^[A-Za-z0-9_.-]+$/u.test(part)&&part!=="."&&part!==".."&&
+    /^[A-Za-z0-9_.+-]+$/u.test(part)&&part!=="."&&part!==".."&&
     !part.endsWith(".")&&!/^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/iu.test(part));
 }
 
@@ -59,8 +59,12 @@ export function parseReviewedGitManifest(bytes,approvedManifestSha256) {
     files.push(Object.freeze({...f}));
   }
   for(const name of names.keys())if(dirs.has(name))fail("GIT_TOOLCHAIN_PATH_COLLISION");
-  if(names.get("cmd/git.exe")!=="cmd/git.exe"||
-    names.get("mingw64/bin/git.exe")!=="mingw64/bin/git.exe")fail("GIT_TOOLCHAIN_ENTRYPOINT_MISSING");
+  // Git for Windows migrated x64 from MINGW64 to UCRT64. Accept exactly
+  // one independently pinned runtime layout; the stable wrapper never changes.
+  const mingw=names.get("mingw64/bin/git.exe")==="mingw64/bin/git.exe";
+  const ucrt=names.get("ucrt64/bin/git.exe")==="ucrt64/bin/git.exe";
+  if(names.get("cmd/git.exe")!=="cmd/git.exe"||(!mingw&&!ucrt))fail("GIT_TOOLCHAIN_ENTRYPOINT_MISSING");
+  if(mingw&&ucrt)fail("GIT_TOOLCHAIN_RUNTIME_AMBIGUOUS");
   // Preserve the manifest's exact order, bound by the approved digest.
   return Object.freeze({schema_version:1,platform:m.platform,architecture:m.architecture,
     version:m.version,entrypoint:m.entrypoint,files:Object.freeze(files),

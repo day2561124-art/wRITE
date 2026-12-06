@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {mkdtemp,mkdir,rm,symlink} from "node:fs/promises";
+import {mkdtemp,mkdir,rm,symlink,unlink,rmdir} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import path from "node:path";
 import {createNexaProjectServiceFactory} from "../../server/src/nexa-project-service-factory.mjs";
@@ -92,5 +92,10 @@ test("repository and namespace root overlaps are denied",async t=>{
   await assert.rejects(f.make().getProjectServices({...f.a,root:f.stateRoot}),error("PROJECT_SERVICE_ROOT_OVERLAP"));
   const namespace=path.join(f.stateRoot,f.a.project_id);
   await symlink(f.b.root,namespace,process.platform==="win32"?"junction":"dir");
-  await assert.rejects(f.make().getProjectServices(f.a),error("UNSAFE_SERVICE_ROOT"));
+  try {
+    await assert.rejects(f.make().getProjectServices(f.a),error("UNSAFE_SERVICE_ROOT"));
+  } finally {
+    if(process.platform==="win32") await rmdir(namespace);
+    else await unlink(namespace);
+  }
 });

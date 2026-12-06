@@ -18,7 +18,8 @@ function descriptor(capability, tool, permission, effect, required, optional = [
     optional: Object.freeze(optional), scope, ...(inputProperties ? { inputProperties } : {}) });
 }
 export const CAPABILITY_DEFINITIONS = Object.freeze([
-  descriptor("filesystem.read", "dev_read_file", "read", false, ["path"], ["maxBytes"]),
+  descriptor("filesystem.read", "dev_read_file", "read", false, ["path"], ["maxBytes"], "workspace",
+    Object.freeze({ maxBytes: Object.freeze({ type: "integer", minimum: 1, maximum: 8192 }) })),
   descriptor("filesystem.list", "dev_list_directory", "read", false, [], ["path", "maxEntries"]),
   descriptor("filesystem.write", "dev_create_file", "write", true, ["path", "content"]),
   descriptor("filesystem.patch", "dev_apply_patch", "write", true, ["path", "oldText", "newText", "expectedSha256"]),

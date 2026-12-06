@@ -9,7 +9,9 @@ import { assertAllowedPathPolicy, assertExistingSafePath, decodeText, isExcluded
   isSupportedTextPath } from "./mcp-development-readonly-tools.mjs";
 import { controlledProcessEnvironment, redactProcessOutput } from "./process-control.mjs";
 
-const exec = promisify(execFile);
+import { execWithBoundedPipeDrain } from "./nexa-appcontainer-pipe-drain.mjs";
+const execFileAsync = promisify(execFile);
+const exec = (file, args, options) => execWithBoundedPipeDrain(file, args, options, { execute: execFileAsync });
 const runnerSource = fileURLToPath(new URL("../../scripts/mcp-powershell-appcontainer.cs", import.meta.url));
 const fileBytes = 256 * 1024;
 const outputBytes = 12 * 1024;
@@ -190,17 +192,21 @@ export async function prepareAppContainerPowerShell({ context, cwd, command, tim
     } while (Date.now() < deadline);
     throw new Error("APPCONTAINER_PROFILE_CLEANUP_UNVERIFIED");
   };
-  const cleanup = async () => {
-    const info = await lstat(root).catch(error => {
-      if (error.code === "ENOENT") return null;
-      throw error;
-    });
-    if (!info) return;
-    if (path.dirname(path.resolve(root)) !== path.resolve(os.tmpdir()) || !path.basename(root).startsWith("nexa-pi-shell-")
-      || !info.isDirectory() || info.isSymbolicLink()) throw new Error("SANDBOX_CLEANUP_PATH_MISMATCH");
-    await awaitGuardianCleanup();
-    await rm(root, { recursive: true, force: true, maxRetries: 4 });
-  };
+  const { createBoundedCleanup } = await import("./nexa-appcontainer-cleanup-deadline.mjs");
+  const cleanup = createBoundedCleanup({
+    checkRoot: async () => {
+      const info = await lstat(root).catch(error => {
+        if (error.code === "ENOENT") return null;
+        throw error;
+      });
+      if (!info) return false;
+      if (path.dirname(path.resolve(root)) !== path.resolve(os.tmpdir()) || !path.basename(root).startsWith("nexa-pi-shell-")
+        || !info.isDirectory() || info.isSymbolicLink()) throw new Error("SANDBOX_CLEANUP_PATH_MISMATCH");
+      return true;
+    },
+    verifyGuardian: awaitGuardianCleanup,
+    removeRoot: () => rm(root, { recursive: true, force: true, maxRetries: 4 }),
+  });
   try {
     if (!windows || !path.isAbsolute(windows)) throw new Error("WINDOWS_APPCONTAINER_UNAVAILABLE");
     await mkdir(path.join(work, relativeCwd), { recursive: true });

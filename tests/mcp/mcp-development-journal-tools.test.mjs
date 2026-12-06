@@ -772,6 +772,25 @@ for (const warm of [false, true]) {
     const status = await service.status();
     assert.equal(status.health, "degraded");
     assert.equal(status.reconciliation_required, true);
+    // Status must not clone the full history, nor expose shared nested records.
+    const originalClone = globalThis.structuredClone;
+    let fullSnapshotCopies = 0;
+    globalThis.structuredClone = (value, ...options) => {
+      if (value?.head && Array.isArray(value.events)) fullSnapshotCopies += 1;
+      return originalClone(value, ...options);
+    };
+    try {
+      const detached = await service.status();
+      assert.equal(fullSnapshotCopies, 0);
+      assert.deepEqual(detached, status);
+      assert.equal(detached.ambiguous_terminal_operations[0].operation_id, operationId);
+      detached.ambiguous_terminal_operations[0].operation_id = "caller-modified";
+      const incident = detached.isolated_operations.find(item => item.operation_id === operationId);
+      assert.ok(incident?.scope);
+      incident.scope.level = "caller-modified";
+      assert.deepEqual(await service.status(), status);
+      assert.equal(fullSnapshotCopies, 0);
+    } finally { globalThis.structuredClone = originalClone; }
   } finally { await clean(fixture); }
 }
 

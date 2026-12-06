@@ -6,7 +6,9 @@ import path from "node:path";
 
 // Configure independent fixture storage before evaluating any service imports.
 // This also prevents accidental use of a managed project root outside staging.
-const dataRoot = mkdtempSync(path.join(realpathSync(tmpdir()), "nexa-jfix-data-"));
+// Node's JS realpath traverses drive ancestors that AppContainer cannot read.
+// Native realpath resolves the granted scratch directory by handle instead.
+const dataRoot = mkdtempSync(path.join(realpathSync.native(tmpdir()), "nexa-jfix-data-"));
 process.once("exit", () => {
   try { rmSync(dataRoot, { recursive: true, force: true }); }
   catch (error) { console.error("J-FIX fixture cleanup failed:", error.message); process.exitCode = 1; }
