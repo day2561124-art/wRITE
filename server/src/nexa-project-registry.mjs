@@ -4,7 +4,11 @@ import { promisify } from "node:util";
 import { lstat, realpath, readFile, open, rename, unlink } from "node:fs/promises";
 import path from "node:path";
 
-const exec = promisify(execFile);
+import { execWithBoundedPipeDrain, execWithFixedGitFileCapture, usesFixedGitFileCapture } from "./nexa-appcontainer-pipe-drain.mjs";
+const execFileAsync = promisify(execFile);
+const exec = (file, args, options) => usesFixedGitFileCapture(file)
+  ? execWithFixedGitFileCapture(file, args, options)
+  : execWithBoundedPipeDrain(file, args, options, { execute: execFileAsync });
 const legacyId = "writer_workbench";
 const projectPattern = /^nexa_project_[a-f0-9]{32}$/u;
 const repositoryPattern = /^nexa_repository_[a-f0-9]{32}$/u;

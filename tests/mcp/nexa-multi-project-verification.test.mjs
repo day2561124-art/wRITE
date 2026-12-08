@@ -19,7 +19,8 @@ const evidence=(suite,r,overrides={})=>verifyMultiProjectIsolationEvidence({suit
   ...(multiProjectVerificationProfile(suite).requires_reviewed_git?{approvedGitManifestSha256:gitPin}:{}),receipt:r,...overrides});
 test("two immutable fixed profiles with exact nonoverlapping entrypoints and unique sources",()=>{
   const c=multiProjectVerificationProfile(core),g=multiProjectVerificationProfile(git);
-  assert.equal(c.source_paths.length,9);assert.equal(g.source_paths.length,3);
+  assert.equal(c.source_paths.length,9);assert.equal(g.source_paths.length,4);
+  assert.ok(g.source_paths.includes("server/src/nexa-appcontainer-pipe-drain.mjs"));
   for(const p of [c,g]){
     assert.equal(p.source_paths[0],p.entrypoint);assert.equal(new Set(p.source_paths).size,p.source_paths.length);
     assert.ok(Object.isFrozen(p));assert.ok(Object.isFrozen(p.source_paths));
@@ -43,7 +44,7 @@ test("source and toolchain pins required and scope-specific",()=>{
 test("receipt must bind suite, runner, sources, reviewed Git, cleanup and isolation",()=>{
   const r=receipt(git);
   for(const change of [{suite:core},{runner_mode:"fixed-hermetic-core"},{execution_mode:"fixed_node"},{toolchain:"node"},
-    {input_manifest_sha256:"c".repeat(64)},{input_file_count:4},{git_toolchain_manifest_sha256:"c".repeat(64)},
+    {input_manifest_sha256:"c".repeat(64)},{input_file_count:3},{git_toolchain_manifest_sha256:"c".repeat(64)},
     {workspace_writes:true},{job_terminated:false},{cleanup_pending:true},{artifacts:[{}]},{isolation_mode:"host"}])
     assert.throws(()=>evidence(git,{...r,...change}),err("INVALID_MULTI_PROJECT_ISOLATION_EVIDENCE"));
   assert.throws(()=>evidence(core,{...receipt(core),git_toolchain_manifest_sha256:gitPin}),err("INVALID_MULTI_PROJECT_ISOLATION_EVIDENCE"));
@@ -59,7 +60,8 @@ test("successful process evidence is not final gate or authorization",()=>{
 
 test("J-FIX has distinct immutable fixed profiles and exact unique dependencies",()=>{
   const c=multiProjectVerificationProfile("mcp_jfix_core"),g=multiProjectVerificationProfile("mcp_jfix_git");
-  assert.equal(c.source_paths.length,7);assert.equal(g.source_paths.length,53);
+  assert.equal(c.source_paths.length,7);assert.equal(g.source_paths.length,54);
+  assert.ok(g.source_paths.includes("server/src/nexa-appcontainer-pipe-drain.mjs"));
   assert.equal(c.runner_mode,"fixed-jfix-core");assert.equal(g.runner_mode,"fixed-jfix-git");
   for(const p of [c,g]){
     assert.ok(Object.isFrozen(p.source_paths));assert.equal(p.source_paths[0],p.entrypoint);

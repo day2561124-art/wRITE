@@ -306,6 +306,42 @@ internal static class PowerShellAppContainer {
     [DllImport("advapi32.dll", EntryPoint = "GetTokenInformation", SetLastError = true)]
     private static extern bool GetTokenInformationBuffer(IntPtr token, int type, IntPtr value, int size, out int required);
 
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool SetTokenInformation(IntPtr token, int type, IntPtr value, int size);
+
+    // Only for a suspended, already package-verified fixed Git verification
+    // child. Normalize its default owner to its own existing TokenUser SID.
+    // Do not change the parent token, user, groups, privileges, DACL or package.
+    private static void NormalizeFixedGitTokenOwner(IntPtr process, SecurityIdentifier expected) {
+        IntPtr token = IntPtr.Zero, user = IntPtr.Zero, owner = IntPtr.Zero, value = IntPtr.Zero;
+        try {
+            Require(OpenProcessToken(process, 0x0088, out token)); // QUERY | ADJUST_DEFAULT
+            VerifyPackageIdentity(token, expected);
+            int needed;
+            GetTokenInformationBuffer(token, 1, IntPtr.Zero, 0, out needed);
+            if (needed <= 0) throw new InvalidOperationException("FIXED_GIT_TOKEN_USER_UNAVAILABLE");
+            user = Marshal.AllocHGlobal(needed);
+            Require(GetTokenInformationBuffer(token, 1, user, needed, out needed));
+            IntPtr userSid = Marshal.ReadIntPtr(user);
+            var expectedOwner = new SecurityIdentifier(userSid);
+            value = Marshal.AllocHGlobal(IntPtr.Size);
+            Marshal.WriteIntPtr(value, userSid);
+            Require(SetTokenInformation(token, 4, value, IntPtr.Size)); // TokenOwner
+            GetTokenInformationBuffer(token, 4, IntPtr.Zero, 0, out needed);
+            if (needed <= 0) throw new InvalidOperationException("FIXED_GIT_TOKEN_OWNER_UNAVAILABLE");
+            owner = Marshal.AllocHGlobal(needed);
+            Require(GetTokenInformationBuffer(token, 4, owner, needed, out needed));
+            if (!expectedOwner.Equals(new SecurityIdentifier(Marshal.ReadIntPtr(owner))))
+                throw new InvalidOperationException("FIXED_GIT_TOKEN_OWNER_MISMATCH");
+            VerifyPackageIdentity(token, expected);
+        } finally {
+            if (value != IntPtr.Zero) Marshal.FreeHGlobal(value);
+            if (owner != IntPtr.Zero) Marshal.FreeHGlobal(owner);
+            if (user != IntPtr.Zero) Marshal.FreeHGlobal(user);
+            Close(ref token);
+        }
+    }
+
     private static void VerifyPackageIdentity(IntPtr token, SecurityIdentifier expected) {
         int required;
         GetTokenInformationBuffer(token, 31, IntPtr.Zero, 0, out required);
@@ -400,7 +436,70 @@ internal static class PowerShellAppContainer {
         catch (UnauthorizedAccessException) { return false; }
     }
 
+    [DllImport("kernel32.dll", EntryPoint = "CreateDirectoryW", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CreatePrivateGitDirectory(string path, ref SecurityAttributes attributes);
+
+    // A fixed-Git job root is one newly created directory at the local
+    // temporary volume's root. Never alter the volume or existing ancestors.
+    private static int CreateFixedGitRoot(string requested) {
+        string target = Path.GetFullPath(requested);
+        string volume = Path.GetPathRoot(Path.GetFullPath(Path.GetTempPath()));
+        string name = Path.GetFileName(target);
+        if (!String.Equals(target, requested, StringComparison.OrdinalIgnoreCase)
+            || !String.Equals(Path.GetDirectoryName(target), volume, StringComparison.OrdinalIgnoreCase)
+            || volume.Length != 3 || volume[1] != ':' || new DriveInfo(volume).DriveType != DriveType.Fixed
+            || !System.Text.RegularExpressions.Regex.IsMatch(name, @"\Anexa-pi-git-[0-9a-f]{32}\z"))
+            throw new InvalidOperationException("FIXED_GIT_ROOT_PATH_INVALID");
+
+        using (var identity = WindowsIdentity.GetCurrent()) {
+            var user = identity.User;
+            if (user == null) throw new InvalidOperationException("FIXED_GIT_ROOT_USER_UNAVAILABLE");
+            var system = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+            var acl = new DirectorySecurity();
+            acl.SetAccessRuleProtection(true, false);
+            acl.SetOwner(user);
+            var inheritance = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
+            acl.AddAccessRule(new FileSystemAccessRule(user, FileSystemRights.FullControl,
+                inheritance, PropagationFlags.None, AccessControlType.Allow));
+            if (!system.Equals(user))
+                acl.AddAccessRule(new FileSystemAccessRule(system, FileSystemRights.FullControl,
+                    inheritance, PropagationFlags.None, AccessControlType.Allow));
+
+            byte[] descriptor = acl.GetSecurityDescriptorBinaryForm();
+            IntPtr buffer = Marshal.AllocHGlobal(descriptor.Length);
+            try {
+                Marshal.Copy(descriptor, 0, buffer, descriptor.Length);
+                var attributes = new SecurityAttributes {
+                    Size = Marshal.SizeOf(typeof(SecurityAttributes)), Descriptor = buffer, Inherit = 0
+                };
+                // CreateDirectoryW is exclusive: never open or adopt an existing path.
+                Require(CreatePrivateGitDirectory(target, ref attributes));
+            } finally { Marshal.FreeHGlobal(buffer); }
+
+            var actual = Directory.GetAccessControl(target, AccessControlSections.Access | AccessControlSections.Owner);
+            if ((File.GetAttributes(target) & FileAttributes.ReparsePoint) != 0
+                || !actual.AreAccessRulesProtected
+                || !user.Equals(actual.GetOwner(typeof(SecurityIdentifier))))
+                throw new InvalidOperationException("FIXED_GIT_ROOT_SECURITY_UNVERIFIED");
+            var rules = actual.GetAccessRules(true, true, typeof(SecurityIdentifier));
+            if (rules.Count != (system.Equals(user) ? 1 : 2))
+                throw new InvalidOperationException("FIXED_GIT_ROOT_DACL_UNVERIFIED");
+            foreach (FileSystemAccessRule rule in rules) {
+                if (rule.IsInherited || rule.AccessControlType != AccessControlType.Allow
+                    || (!user.Equals(rule.IdentityReference) && !system.Equals(rule.IdentityReference))
+                    || rule.FileSystemRights != FileSystemRights.FullControl
+                    || rule.InheritanceFlags != inheritance || rule.PropagationFlags != PropagationFlags.None)
+                    throw new InvalidOperationException("FIXED_GIT_ROOT_DACL_UNVERIFIED");
+            }
+        }
+        return 0;
+    }
+
     public static int Main(string[] args) {
+        if (args.Length == 2 && args[0] == "--create-fixed-git-root") {
+            try { return CreateFixedGitRoot(args[1]); }
+            catch (Exception error) { Console.Error.WriteLine(error.Message); return 1; }
+        }
         if (args.Length > 0 && args[0] == "--profile-guardian") return RunProfileGuardian(args);
         uint timeout;
         if ((args.Length != 3 && args.Length != 4) || !UInt32.TryParse(args[2], out timeout) || timeout < 1000 || timeout > 120000) return 64;
@@ -458,6 +557,41 @@ internal static class PowerShellAppContainer {
             guardian = new ProfileGuardian(name);
             Marshal.ThrowExceptionForHR(DeriveAppContainerSidFromAppContainerName(name, out sid));
             var package = new SecurityIdentifier(sid);
+            if (fixedGit) {
+                // Grant metadata/traversal on the newly provisioned job root
+                // only. Never grant listing, content read, write, inheritance
+                // or access to the volume root or any existing ancestor.
+                string jobRoot = Directory.GetParent(root).FullName;
+                string volume = Path.GetPathRoot(Path.GetFullPath(Path.GetTempPath()));
+                if (!String.Equals(Path.GetFileName(root), "stage", StringComparison.Ordinal)
+                    || !String.Equals(Path.GetDirectoryName(jobRoot), volume, StringComparison.OrdinalIgnoreCase)
+                    || !System.Text.RegularExpressions.Regex.IsMatch(Path.GetFileName(jobRoot), @"\Anexa-pi-git-[0-9a-f]{32}\z")
+                    || (File.GetAttributes(jobRoot) & FileAttributes.ReparsePoint) != 0)
+                    throw new InvalidOperationException("FIXED_GIT_ROOT_PATH_INVALID");
+                using (var identity = WindowsIdentity.GetCurrent()) {
+                    var user = identity.User;
+                    var systemSid = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+                    var acl = Directory.GetAccessControl(jobRoot, AccessControlSections.Access | AccessControlSections.Owner);
+                    if (user == null || !acl.AreAccessRulesProtected
+                        || !user.Equals(acl.GetOwner(typeof(SecurityIdentifier))))
+                        throw new InvalidOperationException("FIXED_GIT_ROOT_SECURITY_UNVERIFIED");
+                    var rules = acl.GetAccessRules(true, true, typeof(SecurityIdentifier));
+                    if (rules.Count != (systemSid.Equals(user) ? 1 : 2))
+                        throw new InvalidOperationException("FIXED_GIT_ROOT_DACL_UNVERIFIED");
+                    foreach (FileSystemAccessRule rule in rules) {
+                        if (rule.IsInherited || rule.AccessControlType != AccessControlType.Allow
+                            || (!user.Equals(rule.IdentityReference) && !systemSid.Equals(rule.IdentityReference))
+                            || rule.FileSystemRights != FileSystemRights.FullControl
+                            || rule.InheritanceFlags != (InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit)
+                            || rule.PropagationFlags != PropagationFlags.None)
+                            throw new InvalidOperationException("FIXED_GIT_ROOT_DACL_UNVERIFIED");
+                    }
+                    acl.AddAccessRule(new FileSystemAccessRule(package,
+                        FileSystemRights.ReadAttributes | FileSystemRights.Traverse,
+                        InheritanceFlags.None, PropagationFlags.None, AccessControlType.Allow));
+                    Directory.SetAccessControl(jobRoot, acl);
+                }
+            }
             AllowDirectory(root, package, FileSystemRights.Modify);
             bool hasTools = Directory.Exists(tools);
             if (hasTools) AllowDirectory(tools, package, FileSystemRights.ReadAndExecute);
@@ -533,6 +667,7 @@ internal static class PowerShellAppContainer {
             Require(GetTokenInformation(token, 29, out isContainer, sizeof(int), out needed));
             if (isContainer != 1) throw new InvalidOperationException("Expected an AppContainer token");
             VerifyPackageIdentity(token, package);
+            if (fixedGit) NormalizeFixedGitTokenOwner(child.Process, package);
             Close(ref stdoutWrite); Close(ref stderrWrite); Close(ref stdinRead);
             var stdout = new Capture(stdoutRead); stdoutRead = IntPtr.Zero;
             var stderr = new Capture(stderrRead); stderrRead = IntPtr.Zero;

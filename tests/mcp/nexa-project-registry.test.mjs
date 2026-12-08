@@ -20,7 +20,10 @@ const gitExecutable=fixtureGitExecutable();
 const fixtureGitEnv=Object.fromEntries(Object.entries(process.env).filter(([k])=>!/^GIT_/iu.test(k)));
 Object.assign(fixtureGitEnv,{GIT_CONFIG_NOSYSTEM:"1",GIT_CONFIG_GLOBAL:process.platform==="win32"?"NUL":"/dev/null",
   GIT_TERMINAL_PROMPT:"0",GIT_OPTIONAL_LOCKS:"0",GIT_ALLOW_PROTOCOL:""});
-const fixtureGit=(args)=>execFileSync(gitExecutable,args,{env:fixtureGitEnv,timeout:10000,windowsHide:true});
+const { execWithFixedGitFileCapture, usesFixedGitFileCapture } = await import("../../server/src/nexa-appcontainer-pipe-drain.mjs");
+const fixtureGit=(args)=>usesFixedGitFileCapture(gitExecutable)
+  ? execWithFixedGitFileCapture(gitExecutable,args,{env:fixtureGitEnv,timeout:10000,windowsHide:true}).stdout
+  : execFileSync(gitExecutable,args,{env:fixtureGitEnv,timeout:10000,windowsHide:true});
 const makeRegistry=options=>createNexaProjectRegistry({...options,gitExecutable});
 
 async function fixture(t) {

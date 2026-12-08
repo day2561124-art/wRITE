@@ -201,7 +201,7 @@ export function buildDevelopmentVerificationManifest({
   } : null;
   // Keep legacy manifest's dependency closure unchanged. The release runner
   // independently verifies exact input paths and toolchain against the profile.
-  const fixedFileCount = result.suite === "mcp_hermetic_core" ? 5 : result.suite === "mcp_hermetic_manifest" ? 3 : jfixCore ? 7 : jfixGit ? 53 : multiCore ? 9 : multiGit ? 3 : null;
+  const fixedFileCount = result.suite === "mcp_hermetic_core" ? 5 : result.suite === "mcp_hermetic_manifest" ? 3 : jfixCore ? 7 : jfixGit ? 54 : multiCore ? 9 : multiGit ? 4 : null;
   const isolationPassed = (!isolated && !multi) || (isolated && fixedFileCount !== null
     && isolationEvidence.isolation_mode === "appcontainer" && isolationEvidence.execution_mode === (multiGit ? "fixed_node_git" : "fixed_node")
     && (!multi || (isolationEvidence.runner_mode === runnerMode

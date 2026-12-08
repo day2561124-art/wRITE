@@ -26,6 +26,7 @@ const profiles = Object.freeze([
   profile("mcp_multi_project_git","tests/tools/nexa-multi-project-git.test.mjs",[
     "tests/mcp/nexa-project-registry.test.mjs",
     "server/src/nexa-project-registry.mjs",
+    "server/src/nexa-appcontainer-pipe-drain.mjs",
   ],true),
   profile("mcp_jfix_core","tests/tools/nexa-jfix-core.test.mjs",[
     "tests/mcp/nexa-checkpoint-prepublication-proof.test.mjs",
@@ -45,6 +46,7 @@ const profiles = Object.freeze([
     "server/src/project-paths.mjs",
     "server/src/mcp-request-tracing.mjs",
     "server/src/mcp-development-checkpoint-tools.mjs",
+    "server/src/nexa-appcontainer-pipe-drain.mjs",
     "server/src/nexa-checkpoint-failure-adapter.mjs",
     "server/src/nexa-checkpoint-prepublication-proof.mjs",
     "server/src/nexa-checkpoint-legacy-resolution.mjs",

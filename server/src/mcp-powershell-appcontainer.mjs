@@ -156,10 +156,14 @@ export async function prepareAppContainerPowerShell({ context, cwd, command, tim
   if (Buffer.byteLength(JSON.stringify(outputs.map(output => output.name))) > 4096) throw new Error("SANDBOX_OUTPUT_PATH_LIMIT");
   const relativeCwd = path.relative(workspaceRoot, canonicalCwd) || ".";
   if (relativeCwd !== ".") relativePath(workspaceRoot, relativeCwd);
-  const root = await mkdtemp(path.join(os.tmpdir(), "nexa-pi-shell-"));
-  const stage = path.join(root, "stage");
-  const work = path.join(stage, "work");
-  const runner = path.join(root, "runner.exe");
+  const tempParent = path.resolve(os.tmpdir());
+  const bootstrap = await mkdtemp(path.join(tempParent, "nexa-pi-shell-"));
+  const bootstrapIdentity = await lstat(bootstrap, { bigint: true });
+  const gitVolume = path.parse(tempParent).root;
+  let root = bootstrap, rootIdentity = bootstrapIdentity;
+  let stage = path.join(root, "stage");
+  let work = path.join(stage, "work");
+  let runner = path.join(root, "runner.exe");
   const commandHash = hash(command);
   const before = new Map();
   const inputManifest = [];
@@ -193,22 +197,60 @@ export async function prepareAppContainerPowerShell({ context, cwd, command, tim
     throw new Error("APPCONTAINER_PROFILE_CLEANUP_UNVERIFIED");
   };
   const { createBoundedCleanup } = await import("./nexa-appcontainer-cleanup-deadline.mjs");
+  const checkOwnedRoot = async (target, identity, shortGit) => {
+    const info = await lstat(target, { bigint: true }).catch(error => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+    if (!info) return false;
+    const parent = shortGit ? gitVolume : tempParent;
+    const name = path.basename(target);
+    if (path.relative(parent, path.dirname(target)) !== ""
+      || !(shortGit ? /^nexa-pi-git-[a-f0-9]{32}$/u.test(name) : name.startsWith("nexa-pi-shell-"))
+      || !info.isDirectory() || info.isSymbolicLink()
+      || !identity || info.ino === 0n || info.ino !== identity.ino || info.dev !== identity.dev
+      || path.relative(target, await realpath(target)) !== "")
+      throw new Error("SANDBOX_CLEANUP_PATH_MISMATCH");
+    return true;
+  };
   const cleanup = createBoundedCleanup({
     checkRoot: async () => {
-      const info = await lstat(root).catch(error => {
-        if (error.code === "ENOENT") return null;
-        throw error;
-      });
-      if (!info) return false;
-      if (path.dirname(path.resolve(root)) !== path.resolve(os.tmpdir()) || !path.basename(root).startsWith("nexa-pi-shell-")
-        || !info.isDirectory() || info.isSymbolicLink()) throw new Error("SANDBOX_CLEANUP_PATH_MISMATCH");
-      return true;
+      const active = await checkOwnedRoot(root, rootIdentity, root !== bootstrap);
+      const compile = root === bootstrap ? active : await checkOwnedRoot(bootstrap, bootstrapIdentity, false);
+      return active || compile;
     },
     verifyGuardian: awaitGuardianCleanup,
-    removeRoot: () => rm(root, { recursive: true, force: true, maxRetries: 4 }),
+    removeRoot: async () => {
+      if (await checkOwnedRoot(root, rootIdentity, root !== bootstrap))
+        await rm(root, { recursive: true, force: true, maxRetries: 4 });
+      if (root !== bootstrap && await checkOwnedRoot(bootstrap, bootstrapIdentity, false))
+        await rm(bootstrap, { recursive: true, force: true, maxRetries: 4 });
+    },
   });
   try {
     if (!windows || !path.isAbsolute(windows)) throw new Error("WINDOWS_APPCONTAINER_UNAVAILABLE");
+    const compiler = path.join(windows, "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe");
+    const compileRunner = () => exec(compiler, ["/nologo", "/target:exe", "/platform:x64", "/out:" + runner, runnerSource],
+      { cwd: bootstrap, env, windowsHide: true, timeout: 30_000, maxBuffer: 65_536 });
+    if (runnerOptions.git) {
+      await compileRunner();
+      const { randomUUID } = await import("node:crypto");
+      const candidate = path.join(gitVolume, "nexa-pi-git-" + randomUUID().replaceAll("-", ""));
+      // Only adopt a newly provisioned root after the native helper verifies
+      // exclusive creation and its protected owner/DACL. An ambiguous result
+      // must not cause the host to delete or populate an unverified path.
+      await exec(runner, ["--create-fixed-git-root", candidate],
+        { cwd: bootstrap, env, windowsHide: true, timeout: 15_000, maxBuffer: 4096 });
+      root = candidate;
+      rootIdentity = null;
+      rootIdentity = await lstat(root, { bigint: true });
+      if (!await checkOwnedRoot(root, rootIdentity, true)) throw new Error("FIXED_GIT_ROOT_UNAVAILABLE");
+      const compiled = runner;
+      runner = path.join(root, "runner.exe");
+      await writeFile(runner, await readFile(compiled), { flag: "wx" });
+      stage = path.join(root, "stage");
+      work = path.join(stage, "work");
+    }
     await mkdir(path.join(work, relativeCwd), { recursive: true });
     await mkdir(path.join(stage, "temp"));
     let total = 0;
@@ -246,9 +288,7 @@ export async function prepareAppContainerPowerShell({ context, cwd, command, tim
       gitEvidence=Object.freeze({git_toolchain_manifest_sha256:staged.manifest_sha256,
         git_toolchain_version:staged.version,git_toolchain_file_count:staged.file_count});
     }
-    const compiler = path.join(windows, "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe");
-    await exec(compiler, ["/nologo", "/target:exe", "/platform:x64", `/out:${runner}`, runnerSource],
-      { cwd: root, env, windowsHide: true, timeout: 30_000, maxBuffer: 65_536 });
+    if (!runnerOptions.git) await compileRunner();
   } catch (error) {
     await cleanup();
     throw error;

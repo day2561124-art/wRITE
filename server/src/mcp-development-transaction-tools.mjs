@@ -41,7 +41,8 @@ import { controlledProcessEnvironment } from "./process-control.mjs";
 import { projectPaths } from "./project-paths.mjs";
 import { resolveDevWorkspaceExecutionContext } from "./mcp-development-workstream-tools.mjs";
 
-const execFileAsync = promisify(execFile);
+import { createFixedReviewedGitExecFile } from "./nexa-appcontainer-pipe-drain.mjs";
+const execFileAsync = createFixedReviewedGitExecFile(promisify(execFile));
 const fixedGitExecutable = process.platform === "win32" ? "git.exe" : "git";
 
 export const DEV_TRANSACTION_SCHEMA_VERSION = 1;

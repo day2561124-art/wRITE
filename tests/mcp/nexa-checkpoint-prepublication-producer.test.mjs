@@ -1,6 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {execFileSync} from "node:child_process";
+import {execFileSync as hostExecFileSync} from "node:child_process";
+import {resolveFixedReviewedGit, execWithFixedGitFileCapture} from "../../server/src/nexa-appcontainer-pipe-drain.mjs";
+const execFileSync = (file, args, options) => {
+  const pinned = resolveFixedReviewedGit();
+  return pinned
+    ? execWithFixedGitFileCapture(pinned, args, options).stdout
+    : hostExecFileSync(file, args, options);
+};
 import {randomUUID} from "node:crypto";
 import {mkdir,mkdtemp,realpath,readFile,readdir,rm,writeFile} from "node:fs/promises";
 import os from "node:os";

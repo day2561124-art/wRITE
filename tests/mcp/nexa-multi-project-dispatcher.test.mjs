@@ -8,7 +8,7 @@ const ctx={workspace_id:"dev_workspace_"+"1".repeat(24),workstream_id:"dev_works
 const facts=suite=>({suite,execution_ok:true,passed:true,exit_code:0,timed_out:false,
   isolation_mode:"appcontainer",execution_mode:suite===git?"fixed_node_git":"fixed_node",
   runner_mode:suite===git?"fixed-multi-project-git":"fixed-multi-project-core",
-  toolchain:suite===git?"node+reviewed_git":"node",input_manifest_sha256:pin,input_file_count:suite===git?3:9,
+  toolchain:suite===git?"node+reviewed_git":"node",input_manifest_sha256:pin,input_file_count:suite===git?4:9,
   job_terminated:true,cleanup_pending:false,workspace_writes:false,post_snapshot_verified:true,
   ...(suite===git?{git_toolchain_manifest_sha256:pin,approved_git_toolchain_manifest_sha256:pin}:{})});
 const build=(suiteResult,verificationRoute="fixed_appcontainer")=>buildDevelopmentVerificationManifest({
@@ -51,11 +51,11 @@ test("legacy isolation facts and field shape remain compatible",()=>{
 test("J-FIX suites use their own exact file count and runner evidence and remain disabled by default",async()=>{
   for(const isGit of [false,true]){
     const suite=isGit?"mcp_jfix_git":"mcp_jfix_core";
-    const r={...facts(isGit?git:core),suite,input_file_count:isGit?53:7,runner_mode:isGit?"fixed-jfix-git":"fixed-jfix-core"};
+    const r={...facts(isGit?git:core),suite,input_file_count:isGit?54:7,runner_mode:isGit?"fixed-jfix-git":"fixed-jfix-core"};
     assert.equal(isFixedIsolatedSuite(suite),true);
     await assert.rejects(runFixedIsolatedVerification({suite,context:ctx,prepare:()=>assert.fail("must not prepare")}),{code:"MULTI_PROJECT_VERIFICATION_DISABLED"});
     assert.equal(build(r).passed,true);assert.equal(build(r,null).passed,false);
-    for(const bad of [{input_file_count:isGit?3:9},{runner_mode:isGit?"fixed-multi-project-git":"fixed-multi-project-core"},
+    for(const bad of [{input_file_count:isGit?4:9},{runner_mode:isGit?"fixed-multi-project-git":"fixed-multi-project-core"},
       {post_snapshot_verified:false},{cleanup_pending:true},{workspace_writes:true},{job_terminated:false}])
       assert.equal(build({...r,...bad}).passed,false);
     if(isGit)assert.equal(build({...r,git_toolchain_manifest_sha256:undefined}).passed,false);

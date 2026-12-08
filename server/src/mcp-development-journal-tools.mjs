@@ -46,7 +46,8 @@ import {
   fingerprintMcpMutationRequest,
 } from "./mcp-operation-reconciliation-context.mjs";
 
-const execFileAsync = promisify(execFile);
+import { createFixedReviewedGitExecFile } from "./nexa-appcontainer-pipe-drain.mjs";
+const execFileAsync = createFixedReviewedGitExecFile(promisify(execFile));
 const parentWorkspaceSnapshotAuthorityIpcClient =
   process.env.WRITER_WORKBENCH_PARENT_SNAPSHOT_AUTHORITY === "1"
     && typeof process.send === "function"

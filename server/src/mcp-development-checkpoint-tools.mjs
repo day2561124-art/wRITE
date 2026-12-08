@@ -45,7 +45,22 @@ import {
 import { controlledProcessEnvironment } from "./process-control.mjs";
 import { projectPaths, projectRoot } from "./project-paths.mjs";
 
-const execFileAsync = promisify(execFile);
+import { resolveFixedReviewedGit, execWithFixedGitFileCapture } from "./nexa-appcontainer-pipe-drain.mjs";
+const hostExecFileAsync = promisify(execFile);
+const execFileAsync = async (file, args, options) => {
+  const pinned = resolveFixedReviewedGit();
+  if (!pinned) return hostExecFileAsync(file, args, options);
+  try {
+    return execWithFixedGitFileCapture(pinned, args, { ...options, encoding: "buffer" });
+  } catch (error) {
+    // Preserve execFile's numeric exit code for ordinary Git refusals.
+    // Capture failures, timeouts and signals remain distinct errors.
+    if (error.code === "FIXED_GIT_CAPTURE_FAILED" &&
+        Number.isInteger(error.status) && error.status !== 0 && !error.signal)
+      error.code = error.status;
+    throw error;
+  }
+};
 const fixedGitExecutable = process.platform === "win32" ? "git.exe" : "git";
 
 export const DEV_CHECKPOINT_SCHEMA_VERSION = 1;
