@@ -172,10 +172,25 @@ export function buildDevelopmentVerificationManifest({
     throw new Error("Unknown development verification route.");
   }
   const isolated = verificationRoute === "fixed_appcontainer";
+  const jfixCore = result.suite === "mcp_jfix_core";
+  const jfixGit = result.suite === "mcp_jfix_git";
+  const multiCore = result.suite === "mcp_multi_project_core" || jfixCore;
+  const multiGit = result.suite === "mcp_multi_project_git" || jfixGit;
+  const multi = multiCore || multiGit;
+  const runnerMode = jfixCore ? "fixed-jfix-core" : jfixGit ? "fixed-jfix-git" : multiGit ? "fixed-multi-project-git" : "fixed-multi-project-core";
   const isolationEvidence = isolated ? {
     route: verificationRoute,
     isolation_mode: suiteResult.isolation_mode === "appcontainer" ? "appcontainer" : null,
-    execution_mode: suiteResult.execution_mode === "fixed_node" ? "fixed_node" : null,
+    execution_mode: suiteResult.execution_mode === "fixed_node" ? "fixed_node" :
+      multiGit && suiteResult.execution_mode === "fixed_node_git" ? "fixed_node_git" : null,
+    ...(multi ? {
+      runner_mode: suiteResult.runner_mode === runnerMode ? suiteResult.runner_mode : null,
+      toolchain: suiteResult.toolchain === (multiGit ? "node+reviewed_git" : "node") ? suiteResult.toolchain : null,
+      ...(multiGit ? {
+        git_toolchain_manifest_sha256: workspaceSnapshotPattern.test(suiteResult.git_toolchain_manifest_sha256 ?? "") ? suiteResult.git_toolchain_manifest_sha256 : null,
+        approved_git_toolchain_manifest_sha256: workspaceSnapshotPattern.test(suiteResult.approved_git_toolchain_manifest_sha256 ?? "") ? suiteResult.approved_git_toolchain_manifest_sha256 : null,
+      } : {}),
+    } : {}),
     input_manifest_sha256: workspaceSnapshotPattern.test(suiteResult.input_manifest_sha256 ?? "")
       ? suiteResult.input_manifest_sha256 : null,
     input_file_count: Number.isSafeInteger(suiteResult.input_file_count) ? suiteResult.input_file_count : null,
@@ -184,9 +199,16 @@ export function buildDevelopmentVerificationManifest({
     workspace_writes: suiteResult.workspace_writes === false ? false : null,
     post_snapshot_verified: suiteResult.post_snapshot_verified === true,
   } : null;
-  const fixedFileCount = result.suite === "mcp_hermetic_core" ? 5 : result.suite === "mcp_hermetic_manifest" ? 3 : null;
-  const isolationPassed = !isolated || (fixedFileCount !== null
-    && isolationEvidence.isolation_mode === "appcontainer" && isolationEvidence.execution_mode === "fixed_node"
+  // Keep legacy manifest's dependency closure unchanged. The release runner
+  // independently verifies exact input paths and toolchain against the profile.
+  const fixedFileCount = result.suite === "mcp_hermetic_core" ? 5 : result.suite === "mcp_hermetic_manifest" ? 3 : jfixCore ? 7 : jfixGit ? 54 : multiCore ? 9 : multiGit ? 4 : null;
+  const isolationPassed = (!isolated && !multi) || (isolated && fixedFileCount !== null
+    && isolationEvidence.isolation_mode === "appcontainer" && isolationEvidence.execution_mode === (multiGit ? "fixed_node_git" : "fixed_node")
+    && (!multi || (isolationEvidence.runner_mode === runnerMode
+      && isolationEvidence.toolchain === (multiGit ? "node+reviewed_git" : "node")))
+    && (!multiGit || (isolationEvidence.git_toolchain_manifest_sha256 !== null &&
+      isolationEvidence.git_toolchain_manifest_sha256 === isolationEvidence.approved_git_toolchain_manifest_sha256))
+    && (!multiCore || (suiteResult.git_toolchain_manifest_sha256 === undefined && suiteResult.approved_git_toolchain_manifest_sha256 === undefined))
     && isolationEvidence.input_manifest_sha256 !== null && isolationEvidence.input_file_count === fixedFileCount
     && isolationEvidence.job_terminated && isolationEvidence.cleanup_pending === false
     && isolationEvidence.workspace_writes === false && isolationEvidence.post_snapshot_verified);

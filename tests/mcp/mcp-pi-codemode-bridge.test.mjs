@@ -48,6 +48,44 @@ realTest("Pi bridge batches actual Workbench reads while preserving file policy"
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
+realTest("Pi bridge reads large files by bounded line ranges without widening file policy", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pi-ranged-readonly-"));
+  try {
+    const expected = Array.from({ length: 300 }, (_, i) => String(i).padStart(4, "0") + " " + "x".repeat(75) + "\n").join("");
+    await writeFile(path.join(root, "large.md"), expected);
+    await writeFile(path.join(root, ".env"), "protected-fixture");
+    const tools = await import("../../server/src/mcp-development-readonly-tools.mjs");
+    let dispatched = 0;
+    const readTool = (name, args, workspaceId) => {
+      dispatched++;
+      assert.equal(workspaceId, bound.workspaceId);
+      return tools[name]({ ...args, workspace_id: workspaceId }, {
+        workspaceContextResolver: async () => ({ root, workspace_id: bound.workspaceId, workspace_type: "fixture", current_head: "fixture" }),
+      });
+    };
+    const options = { ...bound, readTool };
+    const result = await executePiReadOnly({ code: "let next=1, chunks=[]; while(next!==null){const r=await tools.dev_read_file_range({path:'large.md',startLine:next,maxBytes:4096}); if(r.start_line!==next) throw Error('bad range'); chunks.push(r.content); next=r.next_start_line;} return chunks.join('');" }, options);
+    assert.equal(result.ok, true);
+    assert.equal(result.value, expected);
+    assert.equal(result.model_requests, 0);
+    assert.ok(result.host_calls > 1 && result.host_calls <= 8);
+    for (const args of [
+      {path:"large.md",startLine:0}, {path:"large.md",startLine:1.5},
+      {path:"large.md",startLine:10000001}, {path:"large.md",maxBytes:8193},
+      {path:"large.md",workspace_id:"other"},
+    ]) {
+      const before = dispatched;
+      assert.equal((await executePiReadOnly({ code: "return await tools.dev_read_file_range(" + JSON.stringify(args) + ");" }, options)).ok, false);
+      assert.equal(dispatched, before);
+    }
+    for (const target of [".env", "../outside.md", ".git/config"]) {
+      const denied = await executePiReadOnly({ code: "return await tools.dev_read_file_range({path:" + JSON.stringify(target) + "});" }, options);
+      assert.equal(denied.ok, false);
+      assert.equal(JSON.stringify(denied).includes("protected-fixture"), false);
+    }
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
 realTest("Pi bridge blocks extra args, workspace switching and ambient capabilities", async () => {
   let host = 0;
   const options = { ...bound, readTool: async () => { host += 1; return {}; } };

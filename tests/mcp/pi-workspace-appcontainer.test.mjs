@@ -323,13 +323,37 @@ test("fixed hermetic suite executes its real five-file closure in Windows AppCon
     await mkdir(path.dirname(target), { recursive: true });
     await writeFile(target, bytes);
   }
-  const result = await runFixedIsolatedVerification({ suite: FIXED_ISOLATED_SUITE, context: f.context });
+  // Exercise an aliased TEMP path without relaxing cleanup identity checks.
+  const aliasTarget = path.join(f.root, "canonical-temp");
+  const aliasPath = path.join(f.root, "alias-temp");
+  await mkdir(aliasTarget);
+  await symlink(aliasTarget, aliasPath, "junction");
+
+  const previousTemp = process.env.TEMP;
+  const previousTmp = process.env.TMP;
+  let result;
+
+  try {
+    process.env.TEMP = aliasPath;
+    process.env.TMP = aliasPath;
+    result = await runFixedIsolatedVerification({
+      suite: FIXED_ISOLATED_SUITE,
+      context: f.context
+    });
+  } finally {
+    if (previousTemp === undefined) delete process.env.TEMP;
+    else process.env.TEMP = previousTemp;
+
+    if (previousTmp === undefined) delete process.env.TMP;
+    else process.env.TMP = previousTmp;
+  }
   assert.equal(result.passed, true, JSON.stringify(result));
   assert.equal(result.exit_code, 0);
   assert.equal(result.input_file_count, 5);
   assert.equal(result.execution_mode, "fixed_node");
   assert.equal(result.workspace_writes, false);
   assert.equal(result.cleanup_pending, false);
+  assert.equal(result.job_terminated, true);
   assert.match(result.input_manifest_sha256, /^[a-f0-9]{64}$/u);
   for (const [file, bytes] of original) assert.deepEqual(await readFile(path.join(f.context.root, file)), bytes);
 

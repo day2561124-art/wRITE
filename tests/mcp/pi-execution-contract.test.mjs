@@ -25,6 +25,22 @@ export function fixture(overrides = {}) {
   };
 }
 
+test("typed filesystem read metadata matches explicit byte-budget validation", async () => {
+  const { capabilityDefinition } = await import("../../server/src/pi-execution-contract.mjs");
+  const schema = capabilityDefinition("filesystem.read").inputProperties.maxBytes;
+  assert.deepEqual(schema, { type: "integer", minimum: 1, maximum: 8192 });
+  for (const maxBytes of [1, 8192]) {
+    const source = fixture();
+    source.requested_actions[0].input.maxBytes = maxBytes;
+    assert.equal(createExecutionIntent(source).requested_actions[0].input.maxBytes, maxBytes);
+  }
+  for (const maxBytes of [0, 8193, 1.5]) {
+    const source = fixture();
+    source.requested_actions[0].input.maxBytes = maxBytes;
+    assert.throws(() => createExecutionIntent(source), /INVALID_CONTRACT_INTEGER/);
+  }
+});
+
 test("restart projections reject corrupt identities and retry resumes only its captured phase", () => {
   let state = createOperationState(createExecutionIntent(fixture()));
   state = transitionOperation(state, "ADMITTED");
@@ -65,6 +81,23 @@ test("verification levels cannot silently substitute a different suite or omit a
   const valid = { ...request, requested_actions: [full],
     mutation_plan: [{ ...plan, input_sha256: hashExecutionInput(full.input) }] };
   assert.equal(createExecutionIntent(valid).requested_actions[0].input.suite, "all");
+  for (const suite of ["mcp_multi_project_core", "mcp_multi_project_git", "mcp_jfix_core", "mcp_jfix_git"]) {
+    const focused = { ...full, capability: "verification.focused", input: { suite } };
+    const focusedRequest = {
+      ...valid,
+      requested_actions: [focused],
+      mutation_plan: [{ ...plan, input_sha256: hashExecutionInput(focused.input) }],
+      verification: { focused: ["verify"], affected: [], full: [] },
+    };
+    assert.equal(createExecutionIntent(focusedRequest).requested_actions[0].input.suite, suite);
+    for (const level of ["affected", "full"]) {
+      assert.throws(() => createExecutionIntent({
+        ...focusedRequest,
+        requested_actions: [{ ...focused, capability: "verification." + level }],
+        verification: { focused: [], affected: [], full: [], [level]: ["verify"] },
+      }), /VERIFICATION_CAPABILITY_MISMATCH/);
+    }
+  }
   assert.throws(() => createExecutionIntent({ ...valid, verification: { focused: [], affected: [], full: [] } }), /UNDECLARED_VERIFICATION/);
 });
 

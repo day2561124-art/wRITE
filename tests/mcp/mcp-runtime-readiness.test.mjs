@@ -69,4 +69,42 @@ assert.throws(() => createRuntimeReadiness([
   ['checkpoint', async () => ({})], ['transaction', async () => ({})],
 ], null, { dependencies: { checkpoint: ['transaction'] } }), /INVALID_RUNTIME_COMPONENT_DEPENDENCY/u);
 
+// Managed HTTP discovery must not eagerly run development recovery for every
+// connection. The durable worker and standalone stdio keep the default start.
+const startupCalls = [];
+const componentNames = ['journal', 'checkpoint', 'transaction', 'trpg'];
+const makeRuntime = owner => createRuntimeReadiness(componentNames.map(name => [name,
+  async () => { startupCalls.push(`${owner}:${name}`); return { initialized: true }; },
+]), null, { dependencies: { transaction: ['checkpoint'] } });
+const sessions = [makeRuntime('session1'), makeRuntime('session2'), makeRuntime('session3')];
+await Promise.all(sessions.map(session => session.start(['trpg'])));
+assert.deepEqual(startupCalls.sort(), ['session1:trpg', 'session2:trpg', 'session3:trpg']);
+for (const session of sessions) {
+  const components = session.getStatus().components;
+  for (const name of ['journal', 'checkpoint', 'transaction']) {
+    assert.equal(components[name].state, 'idle');
+    assert.equal(components[name].attempts, 0);
+  }
+  assert.equal(components.trpg.state, 'ready');
+}
+startupCalls.length = 0;
+const worker = makeRuntime('worker');
+await worker.start();
+assert.equal(worker.getStatus().state, 'ready');
+assert.deepEqual([...startupCalls].sort(), componentNames.map(name => `worker:${name}`).sort());
+assert.ok(startupCalls.indexOf('worker:checkpoint') < startupCalls.indexOf('worker:transaction'));
+startupCalls.length = 0;
+const transaction = sessions[0].ensure('transaction');
+assert.equal(sessions[0].ensure('transaction'), transaction);
+await transaction;
+assert.deepEqual(startupCalls, ['session1:checkpoint', 'session1:transaction']);
+assert.equal(sessions[1].getStatus().components.checkpoint.state, 'idle');
+await sessions[0].ensure('journal');
+assert.equal(startupCalls.at(-1), 'session1:journal');
+assert.equal(sessions[0].getStatus().state, 'ready');
+const standalone = makeRuntime('standalone');
+await standalone.start(undefined);
+assert.equal(standalone.getStatus().state, 'ready');
+console.log('MCP selective startup regression passed.');
+
 console.log('MCP runtime readiness regression passed.');

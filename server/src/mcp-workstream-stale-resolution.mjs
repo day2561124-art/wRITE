@@ -13,7 +13,7 @@ const reviewedSources = new Set([
   '48acec9d232a35a10cdfb8aa0a950f21524281fef76d4836baf30a57103aa000',
   '1a1a5a0e6bf9ec9a1bbfd505c3b4189a79153a87b964965fba5e33ba0c189bc3',
   'e492e273eb53c5f5d9535521eea1bda209d2d58eb8de43b8be2ffd0e7509f5a1', // Exact reviewed decoder-export-only revision; historical pins retained.
-  '6940254a093ce8798e42dfd71e6e2da1bae2f52195ba34c4395daa22665808a8', // R16 bound bootstrap retains the stale revision check before write.
+  '6940254a093ce8798e42dfd71e6e2da1bae2f52195ba34c4395daa22665808a8', 'a5f4c2ac5f16e98ae435fbeb9a9da3a18eaf33023ff12544ad97d0747279d17a', // R16 bound bootstrap retains the stale revision check before write.
 ]);
 const fail = () => { throw new Error('UNSAFE_WORKSTREAM_STALE_RESOLUTION'); };
 

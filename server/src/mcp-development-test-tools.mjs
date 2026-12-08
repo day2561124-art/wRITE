@@ -9,8 +9,9 @@ import {
   redactProcessOutput,
   terminateProcessTree,
 } from "./process-control.mjs";
-import { projectRoot } from "./project-paths.mjs";
-import { isFixedIsolatedSuite, runFixedIsolatedVerification } from "./mcp-fixed-isolated-verification.mjs";
+import { projectRoot, releaseRoot } from "./project-paths.mjs";
+import { loadProductionMultiProjectRelease } from "./nexa-multi-project-verification.mjs";
+import { isFixedIsolatedSuite, isMultiProjectIsolatedSuite, runFixedIsolatedVerification } from "./mcp-fixed-isolated-verification.mjs";
 import { buildDevelopmentVerificationManifest } from "./mcp-verification-manifest.mjs";
 import { workspaceExecutionProvenance } from "./mcp-development-readonly-tools.mjs";
 import { resolveDevWorkspaceExecutionContext } from "./mcp-development-workstream-tools.mjs";
@@ -28,6 +29,10 @@ export const DEV_TEST_SUITES = Object.freeze([
   "mcp_pi_postseal",
   "mcp_hermetic_core",
   "mcp_hermetic_manifest",
+  "mcp_multi_project_core",
+  "mcp_multi_project_git",
+  "mcp_jfix_core",
+  "mcp_jfix_git",
   "mcp_infrastructure",
   "mcp_reliability",
   "mcp_tunnel",
@@ -49,6 +54,10 @@ const productionSuiteDefinitions = Object.freeze({
   mcp_pi_postseal: Object.freeze({executable:process.execPath,argv:Object.freeze(["tests/tools/mcp-pi-postseal.test.mjs"]),timeoutMs:600_000}),
   mcp_hermetic_core: Object.freeze({ executable: process.execPath, argv: Object.freeze(["tests/tools/mcp-hermetic-core.test.mjs"]), timeoutMs: 120_000 }),
   mcp_hermetic_manifest: Object.freeze({ executable: process.execPath, argv: Object.freeze(["tests/mcp/mcp-verification-manifest.test.mjs"]), timeoutMs: 120_000 }),
+  mcp_multi_project_core: Object.freeze({ executable: process.execPath, argv: Object.freeze(["tests/tools/nexa-multi-project-core.test.mjs"]), timeoutMs: 120_000 }),
+  mcp_multi_project_git: Object.freeze({ executable: process.execPath, argv: Object.freeze(["tests/tools/nexa-multi-project-git.test.mjs"]), timeoutMs: 120_000 }),
+  mcp_jfix_core: Object.freeze({ executable: process.execPath, argv: Object.freeze(["tests/tools/nexa-jfix-core.test.mjs"]), timeoutMs: 120_000 }),
+  mcp_jfix_git: Object.freeze({ executable: process.execPath, argv: Object.freeze(["tests/tools/nexa-jfix-git.test.mjs"]), timeoutMs: 120_000 }),
   mcp_core: Object.freeze({
     executable: process.execPath,
     argv: Object.freeze(["tests/tools/mcp-core.test.mjs"]),
@@ -569,12 +578,16 @@ export function createDevTestRunner({
   outputMaxCharacters = DEV_TEST_OUTPUT_MAX_CHARACTERS,
   workspaceContextResolver = async () => sharedTestWorkspaceContext(),
   dependencyRoot = process.env.WRITER_WORKBENCH_DEPENDENCY_ROOT?.trim() || projectRoot,
+  multiProjectRelease, // trusted constructor-only release setting; default disabled
   journal = { begin: beginDevJournalOperation, complete: completeDevJournalOperation,
     fail: failDevJournalOperation, markDegraded: markDevJournalDegraded },
 } = {}) {
   return async function runTests(input = {}) {
     const { usesScopedAdminDispatcherRoot } = await import("./mcp-powershell-maintenance-tools.mjs");
     const scoped = usesScopedAdminDispatcherRoot();
+    if (isMultiProjectIsolatedSuite(input?.suite) && (!scoped || multiProjectRelease?.enabled !== true)) {
+      throw Object.assign(new Error("MULTI_PROJECT_VERIFICATION_DISABLED"),{code:"MULTI_PROJECT_VERIFICATION_DISABLED"});
+    }
     if (scoped && !isFixedIsolatedSuite(input?.suite)) {
       throw Object.assign(new Error("Use workspace.powershell_isolated to test under the scoped dispatcher."),
         { code: "ISOLATED_VERIFICATION_REQUIRED" });
@@ -682,7 +695,7 @@ export function createDevTestRunner({
 
     let result;
     try {
-      result = scoped ? await runFixedIsolatedVerification({ suite, context }) : await runDefinition(
+      result = scoped ? await runFixedIsolatedVerification({ suite, context, multiProjectRelease }) : await runDefinition(
         suite,
         definition,
         outputMaxCharacters,
@@ -830,6 +843,7 @@ export function createDevTestRunner({
 
 export const dev_run_tests = createDevTestRunner({
   workspaceContextResolver: resolveDevWorkspaceExecutionContext,
+  multiProjectRelease: loadProductionMultiProjectRelease({releaseRoot}),
 });
 
 export function getDevTestSuiteMapping() {

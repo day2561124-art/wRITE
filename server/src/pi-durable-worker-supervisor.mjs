@@ -20,6 +20,8 @@ export function createPiDurableWorkerSupervisor({spawnProcess=spawn,root=release
    env:controlledProcessEnvironment({...testEnvironment,MCP_TOOL_PROFILE:'chatgpt_developer',
     NEXA_MANAGED_PROJECT_ROOT:process.env.NEXA_MANAGED_PROJECT_ROOT,
     NEXA_PI_TASK_AUTHORIZATION_ROOT:process.env.NEXA_PI_TASK_AUTHORIZATION_ROOT,
+    // The trusted launcher owns this pin; never copy it from an engineering request.
+    NEXA_REVIEWED_GIT_MANIFEST_SHA256:process.env.NEXA_REVIEWED_GIT_MANIFEST_SHA256,
     NEXA_PI_REQUIRE_TASK_AUTHORIZATION:process.env.NEXA_PI_REQUIRE_TASK_AUTHORIZATION}),
   });
   const started=Date.now();child=worker;publish({state:'starting',pid:worker.pid??null});

@@ -6161,7 +6161,9 @@ async function dispatch(message) {
   }
 
   if (message.method === "initialize") {
-    void runtimeComponents.start();
+    // The durable worker owns eager recovery for managed HTTP sessions.
+    // Keep TRPG discovery warm; local mutation guards still verify on demand.
+    void runtimeComponents.start(parentPiInspection ? ["trpg"] : undefined);
     const requestedVersion = isObject(message.params) ? optionalString(message.params.protocolVersion, "protocolVersion") : "";
     return makeResult(message.id, {
       protocolVersion: requestedVersion || defaultProtocolVersion,
