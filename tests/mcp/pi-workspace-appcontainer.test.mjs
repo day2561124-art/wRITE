@@ -323,16 +323,6 @@ test("fixed hermetic suite executes its real five-file closure in Windows AppCon
     await mkdir(path.dirname(target), { recursive: true });
     await writeFile(target, bytes);
   }
-  const result = await runFixedIsolatedVerification({ suite: FIXED_ISOLATED_SUITE, context: f.context });
-  assert.equal(result.passed, true, JSON.stringify(result));
-  assert.equal(result.exit_code, 0);
-  assert.equal(result.input_file_count, 5);
-  assert.equal(result.execution_mode, "fixed_node");
-  assert.equal(result.workspace_writes, false);
-  assert.equal(result.cleanup_pending, false);
-  assert.match(result.input_manifest_sha256, /^[a-f0-9]{64}$/u);
-  for (const [file, bytes] of original) assert.deepEqual(await readFile(path.join(f.context.root, file)), bytes);
-
   // Exercise an aliased TEMP path without relaxing cleanup identity checks.
   const aliasTarget = path.join(f.root, "canonical-temp");
   const aliasPath = path.join(f.root, "alias-temp");
@@ -341,12 +331,12 @@ test("fixed hermetic suite executes its real five-file closure in Windows AppCon
 
   const previousTemp = process.env.TEMP;
   const previousTmp = process.env.TMP;
-  let aliasResult;
+  let result;
 
   try {
     process.env.TEMP = aliasPath;
     process.env.TMP = aliasPath;
-    aliasResult = await runFixedIsolatedVerification({
+    result = await runFixedIsolatedVerification({
       suite: FIXED_ISOLATED_SUITE,
       context: f.context
     });
@@ -357,12 +347,15 @@ test("fixed hermetic suite executes its real five-file closure in Windows AppCon
     if (previousTmp === undefined) delete process.env.TMP;
     else process.env.TMP = previousTmp;
   }
-
-  assert.equal(aliasResult.passed, true, JSON.stringify(aliasResult));
-  assert.equal(aliasResult.exit_code, 0);
-  assert.equal(aliasResult.cleanup_pending, false);
-  assert.equal(aliasResult.job_terminated, true);
-  assert.equal(aliasResult.workspace_writes, false);
+  assert.equal(result.passed, true, JSON.stringify(result));
+  assert.equal(result.exit_code, 0);
+  assert.equal(result.input_file_count, 5);
+  assert.equal(result.execution_mode, "fixed_node");
+  assert.equal(result.workspace_writes, false);
+  assert.equal(result.cleanup_pending, false);
+  assert.equal(result.job_terminated, true);
+  assert.match(result.input_manifest_sha256, /^[a-f0-9]{64}$/u);
+  for (const [file, bytes] of original) assert.deepEqual(await readFile(path.join(f.context.root, file)), bytes);
 
   // The fixed entrypoint must propagate a real test failure without host writes.
   const entry = path.join(f.context.root, FIXED_ISOLATED_SOURCE_PATHS[0]);
