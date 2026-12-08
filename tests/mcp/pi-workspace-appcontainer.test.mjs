@@ -333,6 +333,37 @@ test("fixed hermetic suite executes its real five-file closure in Windows AppCon
   assert.match(result.input_manifest_sha256, /^[a-f0-9]{64}$/u);
   for (const [file, bytes] of original) assert.deepEqual(await readFile(path.join(f.context.root, file)), bytes);
 
+  // Exercise an aliased TEMP path without relaxing cleanup identity checks.
+  const aliasTarget = path.join(f.root, "canonical-temp");
+  const aliasPath = path.join(f.root, "alias-temp");
+  await mkdir(aliasTarget);
+  await symlink(aliasTarget, aliasPath, "junction");
+
+  const previousTemp = process.env.TEMP;
+  const previousTmp = process.env.TMP;
+  let aliasResult;
+
+  try {
+    process.env.TEMP = aliasPath;
+    process.env.TMP = aliasPath;
+    aliasResult = await runFixedIsolatedVerification({
+      suite: FIXED_ISOLATED_SUITE,
+      context: f.context
+    });
+  } finally {
+    if (previousTemp === undefined) delete process.env.TEMP;
+    else process.env.TEMP = previousTemp;
+
+    if (previousTmp === undefined) delete process.env.TMP;
+    else process.env.TMP = previousTmp;
+  }
+
+  assert.equal(aliasResult.passed, true, JSON.stringify(aliasResult));
+  assert.equal(aliasResult.exit_code, 0);
+  assert.equal(aliasResult.cleanup_pending, false);
+  assert.equal(aliasResult.job_terminated, true);
+  assert.equal(aliasResult.workspace_writes, false);
+
   // The fixed entrypoint must propagate a real test failure without host writes.
   const entry = path.join(f.context.root, FIXED_ISOLATED_SOURCE_PATHS[0]);
   await writeFile(entry, 'import "node:test"; throw new Error("intentional fixed-suite failure");\n');

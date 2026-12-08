@@ -156,7 +156,7 @@ export async function prepareAppContainerPowerShell({ context, cwd, command, tim
   if (Buffer.byteLength(JSON.stringify(outputs.map(output => output.name))) > 4096) throw new Error("SANDBOX_OUTPUT_PATH_LIMIT");
   const relativeCwd = path.relative(workspaceRoot, canonicalCwd) || ".";
   if (relativeCwd !== ".") relativePath(workspaceRoot, relativeCwd);
-  const tempParent = path.resolve(os.tmpdir());
+  const tempParent = await realpath(path.resolve(os.tmpdir()));
   const bootstrap = await mkdtemp(path.join(tempParent, "nexa-pi-shell-"));
   const bootstrapIdentity = await lstat(bootstrap, { bigint: true });
   const gitVolume = path.parse(tempParent).root;
