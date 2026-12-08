@@ -5,7 +5,7 @@ import{fingerprintMcpMutationRequest}from'./mcp-operation-reconciliation-context
 export const WORKSTREAM_METADATA_LIMIT_RESOLUTION='workstream_metadata_limit_before_write';
 const sourcePins = new Set([
   'e492e273eb53c5f5d9535521eea1bda209d2d58eb8de43b8be2ffd0e7509f5a1',
-  '6940254a093ce8798e42dfd71e6e2da1bae2f52195ba34c4395daa22665808a8',
+  '6940254a093ce8798e42dfd71e6e2da1bae2f52195ba34c4395daa22665808a8', 'a5f4c2ac5f16e98ae435fbeb9a9da3a18eaf33023ff12544ad97d0747279d17a',
 ]);
 const transactionPin='8245ed446c6a5731c4a48ee4edd6ae1014b1a244456e18dd3b92a1386a773845',message='metadata must contain at most 16 properties.';
 const sha=x=>createHash('sha256').update(x).digest('hex'),digest=/^[a-f0-9]{64}$/,txPattern=/^TX-\d{8}-\d{9}-[A-F0-9]{8}$/,stable=v=>JSON.stringify(v,(_,x)=>x&&typeof x==='object'&&!Array.isArray(x)?Object.fromEntries(Object.keys(x).sort().map(k=>[k,x[k]])):x),within=(v,a,b)=>Number.isFinite(Date.parse(v))&&Date.parse(v)>=Date.parse(a)&&Date.parse(v)<=Date.parse(b),fail=()=>{throw Error('UNSAFE_WORKSTREAM_METADATA_LIMIT_RESOLUTION');};

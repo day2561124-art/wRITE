@@ -24,7 +24,7 @@ const fail=code=>{throw Object.assign(new Error(code),{code});};
 const exact=(v,keys)=>v&&typeof v==='object'&&!Array.isArray(v)&&Object.keys(v).sort().join(',')===[...keys].sort().join(',');
 const registryDecoderSourceHashes=new Set([
  'e492e273eb53c5f5d9535521eea1bda209d2d58eb8de43b8be2ffd0e7509f5a1',
- '6940254a093ce8798e42dfd71e6e2da1bae2f52195ba34c4395daa22665808a8',
+ '6940254a093ce8798e42dfd71e6e2da1bae2f52195ba34c4395daa22665808a8', 'a5f4c2ac5f16e98ae435fbeb9a9da3a18eaf33023ff12544ad97d0747279d17a',
 ]);
 const sourceContracts={
  'server/src/mcp-development-workstream-tools.mjs':'1a1a5a0e6bf9ec9a1bbfd505c3b4189a79153a87b964965fba5e33ba0c189bc3',
