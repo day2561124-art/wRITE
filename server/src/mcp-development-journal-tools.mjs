@@ -46,7 +46,8 @@ import {
   fingerprintMcpMutationRequest,
 } from "./mcp-operation-reconciliation-context.mjs";
 
-const execFileAsync = promisify(execFile);
+import { createFixedReviewedGitExecFile } from "./nexa-appcontainer-pipe-drain.mjs";
+const execFileAsync = createFixedReviewedGitExecFile(promisify(execFile));
 const parentWorkspaceSnapshotAuthorityIpcClient =
   process.env.WRITER_WORKBENCH_PARENT_SNAPSHOT_AUTHORITY === "1"
     && typeof process.send === "function"
@@ -846,18 +847,30 @@ export function createDevOperationJournalService({
     // Names/head alone cannot prove that an immutable prefix survived. Check every
     // cached file's identity and nanosecond metadata, including on catch-up passes.
     const prefixStart = timing && performance.now();
-    const prefixChecks = await mapJournalFilesBounded(base.files, async (fileName, index) => {
-      const info = await lstat(path.join(eventsPath, fileName), { bigint: true });
-      if (info.isSymbolicLink() || !info.isFile()
-        || snapshotArtifactVersionToken(info) !== base.versions[index]) {
-        throw new Error(`Journal event-file snapshot changed a previously verified immutable prefix: ${fileName}.`);
-      }
-    });
-    if (timing) {
-      timing.prefix_metadata_ms += performance.now() - prefixStart;
-      timing.prefix_files_checked += base.files.length;
+    // Bound intermediate results as well as in-flight filesystem operations.
+    const batchSize = DEV_JOURNAL_VERIFY_CONCURRENCY * 16;
+    for (let offset = 0; offset < base.files.length; offset += batchSize) {
+      const prefixChecks = await mapJournalFilesBounded(base.files.slice(offset, offset + batchSize), async (fileName, index) => {
+        const info = await lstat(path.join(eventsPath, fileName), { bigint: true });
+        if (info.isSymbolicLink() || !info.isFile()
+          || snapshotArtifactVersionToken(info) !== base.versions[offset + index]) {
+          throw new Error(`Journal event-file snapshot changed a previously verified immutable prefix: ${fileName}.`);
+        }
+      });
+      if (timing) timing.prefix_files_checked += prefixChecks.length;
+      for (const check of prefixChecks) if (check.error) throw check.error;
     }
-    for (const check of prefixChecks) if (check.error) throw check.error;
+    if (timing) timing.prefix_metadata_ms += performance.now() - prefixStart;
+    // A fully rechecked, unchanged prefix needs no replacement history arrays.
+    // Do not accept a changed head merely because the file count is unchanged.
+    if (snapshot.files.length === base.files.length) {
+      if (snapshot.head.latest_sequence !== base.head.latest_sequence
+        || snapshot.head.latest_event_hash !== base.head.latest_event_hash
+        || snapshot.head.latest_event_id !== (base.events.at(-1)?.journal_event_id ?? null)) {
+        throw new Error("Journal head does not match the verified event tail.");
+      }
+      return base;
+    }
     let previousHash = base.head.latest_event_hash;
     let previousSequence = base.head.latest_sequence;
     const events = [...base.events];
@@ -865,40 +878,41 @@ export function createDevOperationJournalService({
     const seenSequence = new Set(events.map((event) => event.sequence));
     const suffix = snapshot.files.slice(base.files.length);
     const suffixStart = timing && performance.now();
-    const loaded = await mapJournalFilesBounded(suffix, async (fileName) => {
-      const filePath = path.join(eventsPath, fileName);
-      const beforeInfo = await lstat(filePath, { bigint: true });
-      if (beforeInfo.isSymbolicLink() || !beforeInfo.isFile() || beforeInfo.size > DEV_JOURNAL_MAX_EXECUTION_EVENT_BYTES) throw new Error(`Unsafe journal event file: ${fileName}.`);
-      const event = parseEvent(await eventReader(filePath, "utf8"));
-      const afterInfo = await lstat(filePath, { bigint: true });
-      const version = snapshotArtifactVersionToken(afterInfo);
-      if (!afterInfo.isFile()
-        || afterInfo.isSymbolicLink()
-        || version === null
-        || snapshotArtifactVersionToken(beforeInfo) !== version) {
-        throw new Error(`Journal event file changed while its immutable snapshot was being verified: ${fileName}.`);
+    for (let offset = 0; offset < suffix.length; offset += batchSize) {
+      const batch = suffix.slice(offset, offset + batchSize);
+      const loaded = await mapJournalFilesBounded(batch, async (fileName) => {
+        const filePath = path.join(eventsPath, fileName);
+        const beforeInfo = await lstat(filePath, { bigint: true });
+        if (beforeInfo.isSymbolicLink() || !beforeInfo.isFile() || beforeInfo.size > DEV_JOURNAL_MAX_EXECUTION_EVENT_BYTES) throw new Error(`Unsafe journal event file: ${fileName}.`);
+        const event = parseEvent(await eventReader(filePath, "utf8"));
+        const afterInfo = await lstat(filePath, { bigint: true });
+        const version = snapshotArtifactVersionToken(afterInfo);
+        if (!afterInfo.isFile()
+          || afterInfo.isSymbolicLink()
+          || version === null
+          || snapshotArtifactVersionToken(beforeInfo) !== version) {
+          throw new Error(`Journal event file changed while its immutable snapshot was being verified: ${fileName}.`);
+        }
+        return { event, version };
+      });
+      if (timing) timing.suffix_files_loaded += batch.length;
+      // Parallel loading never decides sequence, chain, or the first failing event.
+      for (let index = 0; index < batch.length; index += 1) {
+        const fileName = batch[index];
+        if (loaded[index].error) throw loaded[index].error;
+        const { event, version } = loaded[index].value;
+        if (seenSequence.has(event.sequence)) throw new Error(`Duplicate journal sequence ${event.sequence}.`);
+        seenSequence.add(event.sequence);
+        if (event.sequence !== previousSequence + 1) throw new Error(`Journal sequence gap or reorder at ${event.sequence}.`);
+        if (event.previous_event_hash !== previousHash) throw new Error(`Journal previous hash mismatch at ${event.sequence}.`);
+        if (!fileName.startsWith(`${String(event.sequence).padStart(12, "0")}-${event.journal_event_id}`)) throw new Error(`Journal filename/event identity mismatch at ${event.sequence}.`);
+        previousSequence = event.sequence;
+        previousHash = event.event_hash;
+        events.push(event);
+        versions.push(version);
       }
-      return { event, version };
-    });
-    if (timing) {
-      timing.suffix_load_ms += performance.now() - suffixStart;
-      timing.suffix_files_loaded += suffix.length;
     }
-    // Parallel loading never decides sequence, chain, or the first failing event.
-    for (let index = 0; index < suffix.length; index += 1) {
-      const fileName = suffix[index];
-      if (loaded[index].error) throw loaded[index].error;
-      const { event, version } = loaded[index].value;
-      if (seenSequence.has(event.sequence)) throw new Error(`Duplicate journal sequence ${event.sequence}.`);
-      seenSequence.add(event.sequence);
-      if (event.sequence !== previousSequence + 1) throw new Error(`Journal sequence gap or reorder at ${event.sequence}.`);
-      if (event.previous_event_hash !== previousHash) throw new Error(`Journal previous hash mismatch at ${event.sequence}.`);
-      if (!fileName.startsWith(`${String(event.sequence).padStart(12, "0")}-${event.journal_event_id}`)) throw new Error(`Journal filename/event identity mismatch at ${event.sequence}.`);
-      previousSequence = event.sequence;
-      previousHash = event.event_hash;
-      events.push(event);
-      versions.push(version);
-    }
+    if (timing) timing.suffix_load_ms += performance.now() - suffixStart;
     if (snapshot.head.latest_sequence !== previousSequence
       || snapshot.head.latest_event_hash !== previousHash
       || snapshot.head.latest_event_id !== (events.at(-1)?.journal_event_id ?? null)) {
@@ -2584,7 +2598,9 @@ export function createDevOperationJournalService({
 
   async function status() {
     try {
-      return statusFromVerification(await verify());
+      // Verify against the authoritative physical snapshot, then detach only
+      // the bounded public projection rather than cloning all historical events.
+      return structuredClone(statusFromVerification(await verifyShared()));
     } catch (error) {
       if (isTransientJournalVerificationError(error) && runtimeHealth !== "corrupt") {
         return {
@@ -2757,6 +2773,13 @@ function verifiedMcpTestResult(events,started,terminal) {
           });
         }
       };
+      const checkpointFailure = context.tool_name === "dev_workspace_create_checkpoint";
+      // The adapter consumes only a freshly verified server-side snapshot.
+      const recordCheckpointFailureHere = async (verification, errorOrResult) => {
+        const { recordCheckpointFailure } = await import("./nexa-checkpoint-failure-adapter.mjs");
+        return recordCheckpointFailure({events:verification.events, parentOperationId:admission.operation_id,
+          fail, isolationRejected:isJournalIsolationFailure(errorOrResult)});
+      };
       try {
         value = await callback();
       } catch (error) {
@@ -2770,6 +2793,10 @@ function verifiedMcpTestResult(events,started,terminal) {
         if (shell) {
           await recordFailure((isPowerShellPreDispatchFailure(error, admission) || isJournalIsolationFailure(error))
             && !childStarts(verification.events).length);
+          throw error;
+        }
+        if (checkpointFailure) {
+          await recordCheckpointFailureHere(verification, error);
           throw error;
         }
         const beforeChild = ["dev_create_file", "dev_apply_patch"].includes(context.tool_name) && !verification.events.some(event =>
@@ -2789,6 +2816,9 @@ function verifiedMcpTestResult(events,started,terminal) {
       if (value?.isError === true || (!completedCommandObservation && (payload?.ok === false || payload?.execution_ok === false))) {
         const verification = await verify();
         const children = childStarts(verification.events);
+        if (checkpointFailure) {
+          await recordCheckpointFailureHere(verification, value);
+        } else {
         const childWitness = shell && witnessedNoEffectChild(verification.events, children);
         const isolationRejected = children.length === 0 && isJournalIsolationFailure(value);
         const noEffect = isolationRejected || (shell ? childWitness || children.length === 0 && isPowerShellPreDispatchFailure(value, admission)
@@ -2798,6 +2828,7 @@ function verifiedMcpTestResult(events,started,terminal) {
           event.operation_id === child.operation_id && terminalStageSet.has(event.stage)
           && ["failed_no_effect", "no_effect_observed"].includes(event.result?.outcome))));
         await recordFailure(noEffect, childWitness);
+        }
       } else {
         const verification = await verify();
         const children = verification.events.filter((event) => event.parent_operation_id === admission.operation_id
@@ -2807,7 +2838,19 @@ function verifiedMcpTestResult(events,started,terminal) {
             && terminalStageSet.has(event.stage));
           return !terminal || terminal.result?.reconciliation_required === true || terminal.result?.outcome === "ambiguous_effect";
         });
-        if (uncertain) {
+        // A failed/no-effect child must not be converted to a successful
+        // outer checkpoint receipt merely because the callback returned JSON.
+        const checkpointSuccess = !checkpointFailure || (children.length === 1 &&
+          children[0].operation_type === "checkpoint_create" &&
+          children[0].tool_name === context.tool_name &&
+          checkpointIdPattern.test(payload.checkpoint_id ?? "") &&
+          children[0].result?.checkpoint_id === payload.checkpoint_id &&
+          verification.events.some(event => event.operation_id === children[0].operation_id &&
+            event.stage === "operation_completed" &&
+            event.result?.checkpoint_id === payload.checkpoint_id &&
+            event.result?.registry_reconciliation_required !== true &&
+            event.links?.some(link => link.relation === "produced" && link.checkpoint_id === payload.checkpoint_id)));
+        if (uncertain || !checkpointSuccess) {
           await fail(admission.operation_id, { result: { outcome: "ambiguous_effect", reconciliation_required: true } });
           throw new Error("RECONCILIATION_RECOVERY_REQUIRED");
         }

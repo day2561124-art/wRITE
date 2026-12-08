@@ -596,15 +596,47 @@ async function runFixedGit({
   let timedOut = false;
 
   try {
-    child = spawn(executable, argv, {
-      cwd: repositoryRoot,
-      env: fixedGitEnvironment(),
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
-      shell: false,
-      detached: false,
-    });
-    activeGitChildren.add(child);
+    const { resolveFixedReviewedGit, execWithFixedGitFileCapture } =
+      await import("./nexa-appcontainer-pipe-drain.mjs");
+    const pinned = resolveFixedReviewedGit();
+    if (pinned) {
+      // The fixed J-FIX checkpoint path calls createDevGitTools().status()
+      // after its six fixture Git calls. Avoid libuv pipe creation only in
+      // the admitted reviewed-Git runner. Keep the usual bounded collectors
+      // and distinguish Git exit failures from capture/start failures.
+      if (executable !== "git.exe" && executable !== pinned)
+        throw new Error("FIXED_REVIEWED_GIT_EXECUTABLE_MISMATCH");
+      try {
+        const result = execWithFixedGitFileCapture(pinned, argv, {
+          cwd: repositoryRoot, env: fixedGitEnvironment(), timeout: timeoutMs,
+          maxBuffer: 8 * 1024 * 1024, encoding: "buffer", windowsHide: true
+        });
+        stdout.append(result.stdout);
+        stderr.append(result.stderr);
+        exitCode = 0;
+      } catch (error) {
+        if (error.code === "FIXED_GIT_CAPTURE_FAILED") {
+          stdout.append(error.stdout);
+          stderr.append(error.stderr);
+          exitCode = Number.isInteger(error.status) ? error.status : null;
+          signal = typeof error.signal === "string" ? error.signal : null;
+        } else if (error.code === "ETIMEDOUT") {
+          timedOut = true;
+        } else {
+          throw error;
+        }
+      }
+    } else {
+      child = spawn(executable, argv, {
+        cwd: repositoryRoot,
+        env: fixedGitEnvironment(),
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+        shell: false,
+        detached: false,
+      });
+      activeGitChildren.add(child);
+    }
   } catch (error) {
     spawnError = error;
   }

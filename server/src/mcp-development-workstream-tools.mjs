@@ -9,7 +9,8 @@ import { controlledProcessEnvironment } from "./process-control.mjs";
 import { findWindowsPathLockOwners } from "./mcp-windows-lock-owner-diagnostics.mjs";
 import { projectPaths, projectRoot, resolveProjectPath } from "./project-paths.mjs";
 
-const execFileAsync = promisify(execFile);
+import { createFixedReviewedGitExecFile } from "./nexa-appcontainer-pipe-drain.mjs";
+const execFileAsync = createFixedReviewedGitExecFile(promisify(execFile));
 
 export const DEV_WORKSTREAM_SCHEMA_VERSION = 1;
 export const DEV_WORKSTREAM_PURPOSES = Object.freeze(["primary", "experiment", "candidate"]);

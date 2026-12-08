@@ -11,14 +11,15 @@ export const PERMISSIONS = Object.freeze(["read", "workspace_create", "write", "
 export const PI_TASK_AUTHORIZATION_ID = /^pi_task_[a-f0-9]{32}$/u;
 export const WINDOWS_SERVICE_NAME = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}$/u;
 export const WINDOWS_APPROVED_SCRIPT_ID = /^(?!(?:aux|con|nul|prn|com[0-9]|lpt[0-9])$)[a-z0-9][a-z0-9_-]{0,63}$/u;
-const suites = ["mcp", "mcp_core", "mcp_pi_postseal", "mcp_hermetic_core", "mcp_hermetic_manifest", "mcp_infrastructure", "mcp_reliability", "mcp_tunnel",
+const suites = ["mcp", "mcp_core", "mcp_pi_postseal", "mcp_hermetic_core", "mcp_hermetic_manifest", "mcp_multi_project_core", "mcp_multi_project_git", "mcp_jfix_core", "mcp_jfix_git", "mcp_infrastructure", "mcp_reliability", "mcp_tunnel",
   "communication", "world_simulation", "cognition", "memory_retrieval"];
 function descriptor(capability, tool, permission, effect, required, optional = [], scope = "workspace", inputProperties) {
   return Object.freeze({ capability, tool, permission, effect, required: Object.freeze(required),
     optional: Object.freeze(optional), scope, ...(inputProperties ? { inputProperties } : {}) });
 }
 export const CAPABILITY_DEFINITIONS = Object.freeze([
-  descriptor("filesystem.read", "dev_read_file", "read", false, ["path"], ["maxBytes"]),
+  descriptor("filesystem.read", "dev_read_file", "read", false, ["path"], ["maxBytes"], "workspace",
+    Object.freeze({ maxBytes: Object.freeze({ type: "integer", minimum: 1, maximum: 8192 }) })),
   descriptor("filesystem.list", "dev_list_directory", "read", false, [], ["path", "maxEntries"]),
   descriptor("filesystem.write", "dev_create_file", "write", true, ["path", "content"]),
   descriptor("filesystem.patch", "dev_apply_patch", "write", true, ["path", "oldText", "newText", "expectedSha256"]),

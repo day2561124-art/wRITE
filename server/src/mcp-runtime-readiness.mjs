@@ -73,7 +73,7 @@ export function createRuntimeReadiness(steps, onStatusChange, { clock = Date.now
     return component.pending;
   }
 
-  const start = () => Promise.allSettled([...components.keys()].map(ensure));
+  const start = (names = order) => Promise.allSettled(names.map(ensure));
   function invalidate(name, error) {
     const component = components.get(name);
     if (!component || component.state !== "ready") return;

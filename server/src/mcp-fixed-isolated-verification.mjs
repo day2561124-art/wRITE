@@ -22,7 +22,8 @@ export const FIXED_MANIFEST_SOURCE_PATHS = Object.freeze([
   "server/src/mcp-verification-failure-classifier.mjs",
 ]);
 export const FIXED_ISOLATED_TIMEOUT_MS = 120_000;
-export const isFixedIsolatedSuite = suite => suite === FIXED_ISOLATED_SUITE || suite === FIXED_MANIFEST_SUITE;
+export const isMultiProjectIsolatedSuite = suite => ["mcp_multi_project_core","mcp_multi_project_git","mcp_jfix_core","mcp_jfix_git"].includes(suite);
+export const isFixedIsolatedSuite = suite => suite === FIXED_ISOLATED_SUITE || suite === FIXED_MANIFEST_SUITE || isMultiProjectIsolatedSuite(suite);
 
 function reject(code) {
   throw Object.assign(new Error(code), { code });
@@ -30,6 +31,7 @@ function reject(code) {
 
 export function fixedIsolatedVerificationPlan(suite, context) {
   if (!isFixedIsolatedSuite(suite)) reject("ISOLATED_VERIFICATION_REQUIRED");
+  if (isMultiProjectIsolatedSuite(suite)) reject("MULTI_PROJECT_PROFILE_REQUIRED");
   const manifestSuite = suite === FIXED_MANIFEST_SUITE;
   if (context?.workspace_type !== "isolated_worktree" ||
       context.workstream_state !== "active" || context.lifecycle_state !== "active" ||
@@ -74,7 +76,52 @@ async function observeInputManifest(root, paths) {
 // This is a trusted server-side runner, not an additional authorization source.
 // The enclosing dev_run_tests handler continues to own Journal admission,
 // snapshot provenance and durable completion.
-export async function runFixedIsolatedVerification({ suite, context, prepare = prepareAppContainerPowerShell }) {
+export async function runFixedIsolatedVerification({ suite, context, prepare = prepareAppContainerPowerShell,
+  multiProjectRelease } = {}) {
+  // Multi-project modes remain opt-in by release-owned configuration. No
+  // request data, workspace file or inherited PATH can grant this authority.
+  if (isMultiProjectIsolatedSuite(suite)) {
+    if (multiProjectRelease?.enabled !== true) reject("MULTI_PROJECT_VERIFICATION_DISABLED");
+    const {multiProjectVerificationProfile,multiProjectVerificationPlan,verifyMultiProjectIsolationEvidence}=await import("./nexa-multi-project-verification.mjs");
+    const p=multiProjectVerificationPlan(suite,context);
+    const git=multiProjectVerificationProfile(suite).requires_reviewed_git;
+    const jfix=suite==="mcp_jfix_core"||suite==="mcp_jfix_git";
+    const reviewedGit=git?multiProjectRelease.reviewedGit:undefined;
+    if(git&&(!reviewedGit||!Buffer.isBuffer(reviewedGit.manifestBytes)||
+        !/^[a-f0-9]{64}$/u.test(reviewedGit.approvedManifestSha256??"")||
+        sha256(reviewedGit.manifestBytes)!==reviewedGit.approvedManifestSha256))
+      reject("REVIEWED_GIT_CONFIGURATION_REQUIRED");
+    const expectedManifest=await observeInputManifest(context.root,p.sandbox_paths);
+    const prepared=await prepare({context,cwd:p.cwd,command:"fixed native multi-project verification",
+      timeoutMs:p.timeoutMs,sandbox_paths:[...p.sandbox_paths],sandbox_directories:[],output_paths:[],
+      toolchain:p.toolchain,fixedMultiProjectCore:!jfix&&!git,fixedMultiProjectGit:!jfix&&git,
+      fixedJfixCore:jfix&&!git,fixedJfixGit:jfix&&git,
+      ...(git?{reviewedGit}: {})});
+    let observed;
+    try {
+      if(prepared.manifest?.input_manifest_sha256!==expectedManifest||
+          prepared.manifest?.input_file_count!==p.sandbox_paths.length||
+          (git&&prepared.manifest?.git_toolchain_manifest_sha256!==reviewedGit.approvedManifestSha256))
+        reject("ISOLATED_VERIFICATION_INPUT_CHANGED");
+      observed=await prepared.run();
+    } finally {
+      await prepared.cleanup();
+    }
+    const evidence=verifyMultiProjectIsolationEvidence({suite,inputManifestSha256:expectedManifest,
+      ...(git?{approvedGitManifestSha256:reviewedGit.approvedManifestSha256}:{}),
+      receipt:{...observed,suite,cleanup_pending:false}});
+    if(await observeInputManifest(context.root,p.sandbox_paths)!==expectedManifest)
+      reject("ISOLATED_VERIFICATION_INPUT_CHANGED");
+    return {suite,execution_ok:observed.execution_ok===true,passed:evidence.process_passed,
+      exit_code:observed.exit_code,signal:null,timed_out:observed.timed_out===true,duration_ms:observed.duration_ms,
+      stdout:observed.stdout,stderr:observed.stderr,stdout_truncated:observed.stdout_truncated===true,
+      stderr_truncated:observed.stderr_truncated===true,isolation_mode:"appcontainer",
+      execution_mode:observed.execution_mode,runner_mode:p.runner_mode,toolchain:p.toolchain,
+      workspace_writes:false,input_manifest_sha256:expectedManifest,input_file_count:evidence.input_file_count,
+      ...(git?{git_toolchain_manifest_sha256:evidence.git_toolchain_manifest_sha256,
+        approved_git_toolchain_manifest_sha256:reviewedGit.approvedManifestSha256}:{}),
+      cleanup_pending:false,job_terminated:true};
+  }
   const plan = fixedIsolatedVerificationPlan(suite, context);
   const expectedManifest = await observeInputManifest(context.root, plan.sandbox_paths);
   const prepared = await prepare(plan);

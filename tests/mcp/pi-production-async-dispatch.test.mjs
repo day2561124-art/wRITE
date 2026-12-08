@@ -176,6 +176,29 @@ test('a pre-aborted worker performs no discovery or dispatch',async()=>{
  await runPiDurableWorker({controller:{discover:async()=>{calls++;return [];},execute:async()=>{calls++;}},signal:abort.signal,observe:()=>{}});
  assert.equal(calls,0);
 });
+test('the host forwards only the configured reviewed Git pin to its worker',()=>{
+ const key='NEXA_REVIEWED_GIT_MANIFEST_SHA256';
+ const other='NEXA_REVIEWED_GIT_UNAPPROVED_SOURCE';
+ const previous=process.env[key],previousOther=process.env[other];
+ const supervisors=[];
+ try{
+  process.env[other]='untrusted-fixture';
+  for(const pin of [undefined,'a'.repeat(64)]){
+   if(pin===undefined)delete process.env[key];else process.env[key]=pin;
+   const supervisor=createPiDurableWorkerSupervisor({spawnProcess:(_node,_argv,options)=>{
+    assert.equal(options.env[key],pin);
+    assert.equal(Object.hasOwn(options.env,other),false);
+    const child=new EventEmitter();child.pid=41000;child.stderr=new EventEmitter();child.connected=true;
+    child.send=(_message,callback)=>callback();return child;
+   }});
+   supervisors.push(supervisor);
+  }
+ }finally{
+  for(const supervisor of supervisors)supervisor.drain();
+  if(previous===undefined)delete process.env[key];else process.env[key]=previous;
+  if(previousOther===undefined)delete process.env[other];else process.env[other]=previousOther;
+ }
+});
 test('the host supervisor restarts a failed worker and never restarts after drain',async()=>{
  const workers=[],messages=[];
  const supervisor=createPiDurableWorkerSupervisor({minRestartMs:10,maxRestartMs:20,spawnProcess:(_node,argv,options)=>{

@@ -45,7 +45,22 @@ import {
 import { controlledProcessEnvironment } from "./process-control.mjs";
 import { projectPaths, projectRoot } from "./project-paths.mjs";
 
-const execFileAsync = promisify(execFile);
+import { resolveFixedReviewedGit, execWithFixedGitFileCapture } from "./nexa-appcontainer-pipe-drain.mjs";
+const hostExecFileAsync = promisify(execFile);
+const execFileAsync = async (file, args, options) => {
+  const pinned = resolveFixedReviewedGit();
+  if (!pinned) return hostExecFileAsync(file, args, options);
+  try {
+    return execWithFixedGitFileCapture(pinned, args, { ...options, encoding: "buffer" });
+  } catch (error) {
+    // Preserve execFile's numeric exit code for ordinary Git refusals.
+    // Capture failures, timeouts and signals remain distinct errors.
+    if (error.code === "FIXED_GIT_CAPTURE_FAILED" &&
+        Number.isInteger(error.status) && error.status !== 0 && !error.signal)
+      error.code = error.status;
+    throw error;
+  }
+};
 const fixedGitExecutable = process.platform === "win32" ? "git.exe" : "git";
 
 export const DEV_CHECKPOINT_SCHEMA_VERSION = 1;
@@ -335,6 +350,11 @@ async function removeLockFile(lockPath, attempts = 80) {
   return false;
 }
 
+// Private identity witness: only the genuine exhausted acquisition loop
+// may mark an error as pre-callback lock contention. Error codes or messages
+// supplied by callbacks, hooks, or callers are not proof.
+const storeLockAcquisitionTimeouts = new WeakSet();
+
 async function acquireStoreLock(lockPath, timeoutMs = 2000) {
   const deadline = performance.now() + timeoutMs;
   do {
@@ -360,7 +380,9 @@ async function acquireStoreLock(lockPath, timeoutMs = 2000) {
       if (remainingMs > 0) await new Promise((resolve) => setTimeout(resolve, Math.min(25, remainingMs)));
     }
   } while (performance.now() < deadline);
-  throw checkpointError("CHECKPOINT_STORE_BUSY", `Could not acquire checkpoint-store maintenance lock within ${timeoutMs / 1000} seconds.`);
+  const error = checkpointError("CHECKPOINT_STORE_BUSY", `Could not acquire checkpoint-store maintenance lock within ${timeoutMs / 1000} seconds.`);
+  storeLockAcquisitionTimeouts.add(error);
+  throw error;
 }
 
 async function releaseStoreLock(handle, lockPath) {
@@ -561,6 +583,7 @@ export function createDevCheckpointService({
   quotas = defaultQuotas,
   hooks = {},
   journal = null,
+  verifyLegacyRecoveryAuthority = null, // trusted host-only dependency; no default authority
 } = {}) {
   const effectiveQuotas = { ...defaultQuotas, ...quotas };
   const paths = {
@@ -868,10 +891,12 @@ export function createDevCheckpointService({
       },
     });
     let identityPublished = false;
+    let maintenanceCallbackEntered = false;
     let storedBytes = 0;
     let reusedBytes = 0;
     try {
       const result = await withLock(async () => {
+        maintenanceCallbackEntered = true;
         const identityManifests = new Map();
         const registry = await reconcileRegistryUnlocked(identityManifests);
         const activeWorkspaceCount = registry.checkpoints.filter((entry) => entry.state === "active" && entry.workspace_id === context.workspace_id).length;
@@ -987,7 +1012,23 @@ export function createDevCheckpointService({
             result: { checkpoint_id: checkpointId, checkpoint_visible: true, registry_reconciliation_required: true, reason: String(error.message).slice(0, 512) },
           });
         } else {
-          await journalApi.fail(journalOperation.operation_id, { result: { checkpoint_id: checkpointId, checkpoint_visible: false, reason: String(error.message).slice(0, 512) } });
+          // "No effect" refers to this checkpoint publication, not an
+          // assertion that lock maintenance or directory initialization did
+          // not touch filesystem metadata. Once the callback entered, any
+          // failure is conservatively left to the normal reconciliation path.
+          const prepublicationLockTimeout = !maintenanceCallbackEntered &&
+            storedBytes === 0 && reusedBytes === 0 &&
+            storeLockAcquisitionTimeouts.has(error) && error.code === "CHECKPOINT_STORE_BUSY";
+          await journalApi.fail(journalOperation.operation_id, {
+            result: { checkpoint_id: checkpointId, checkpoint_visible: false,
+              reason: String(error.message).slice(0, 512),
+              ...(prepublicationLockTimeout ? {
+                outcome: "failed_no_effect", reconciliation_required: false,
+                error_code: "CHECKPOINT_STORE_BUSY",
+                failure_phase: "before_maintenance_callback",
+                maintenance_callback_entered: false,
+              } : {}) },
+          });
         }
       } catch (journalError) {
         await journalApi.markDegraded(`checkpoint create failure terminal append failed: ${journalError.message}`, journalOperation.operation_id);
@@ -1505,6 +1546,94 @@ export function createDevCheckpointService({
     }
   }
 
+  // Host-only, read-only observation. Never call reconcileRegistryUnlocked()
+  // or ensureStore(): both may write. Only a temporary maintenance lock is
+  // created. A trusted outer lease must keep all publishers quiescent even
+  // after the lock is released, until the separate Journal recovery decision.
+  async function inspectLegacyRecoveryStore(history, lease) {
+    if (typeof verifyLegacyRecoveryAuthority !== "function" ||
+        typeof lease?.assertExclusive !== "function" ||
+        !isObject(history) || !checkpointIdPattern.test(history.checkpoint_id ?? "") ||
+        !sha256Pattern.test(history.terminal_hash ?? "") ||
+        typeof history.workspace_id !== "string" ||
+        typeof history.operation_id !== "string" || typeof history.child_operation_id !== "string") {
+      throw checkpointError("HOST_RECOVERY_AUTHORITY_REQUIRED", "Trusted legacy checkpoint recovery authority is required.");
+    }
+    // Only the reviewed history inspector may supply this immutable binding.
+    const target = Object.freeze({
+      operation_id: history.operation_id, child_operation_id: history.child_operation_id,
+      checkpoint_id: history.checkpoint_id, workspace_id: history.workspace_id,
+      workstream_id: history.workstream_id, terminal_hash: history.terminal_hash,
+      journal_head_hash: history.journal_head_hash, journal_head_sequence: history.journal_head_sequence,
+    });
+    const assertAuthority = async () => {
+      if (await lease.assertExclusive() !== true) throw checkpointError("HOST_RECOVERY_AUTHORITY_REQUIRED", "Recovery lease is not exclusive.");
+      const proof = await verifyLegacyRecoveryAuthority(target, lease);
+      if (proof?.original_owner_quiescent !== true || proof.publishers_quiescent !== true ||
+          proof.produced_link_absent !== true || proof.terminal_hash !== target.terminal_hash ||
+          proof.journal_head_hash !== target.journal_head_hash) {
+        throw checkpointError("HOST_RECOVERY_AUTHORITY_REQUIRED", "Recovery authority or Journal provenance is incomplete.");
+      }
+    };
+    await assertAuthority();
+    for (const dir of [storageRoot, path.join(storageRoot,"blobs"), paths.blobs,
+      path.join(storageRoot,"manifests"), paths.identities, paths.content]) {
+      await safeDirectory(dir);
+      const resolved = await realpath(dir), expected = path.resolve(dir);
+      if (process.platform === "win32" ? resolved.toLowerCase() !== expected.toLowerCase() : resolved !== expected)
+        throw checkpointError("CHECKPOINT_STORE_CORRUPT", "Recovery observation refuses aliased store paths.");
+    }
+    let handle;
+    try {
+      handle = await open(paths.lock, "wx");
+    } catch (error) {
+      if (["EEXIST","EPERM","EBUSY"].includes(error?.code))
+        throw checkpointError("CHECKPOINT_STORE_BUSY", "Recovery observation refuses an existing maintenance lock.");
+      throw error;
+    }
+    try {
+      await handle.writeFile(JSON.stringify({pid:process.pid,hostname:os.hostname(),acquired_at:clock().toISOString()})+"\n","utf8");
+      await handle.sync();
+      await assertAuthority();
+      const registryFile = await lstat(paths.registry); // missing is not an empty healthy store
+      if (!registryFile.isFile() || registryFile.isSymbolicLink() || registryFile.nlink !== 1)
+        throw checkpointError("CHECKPOINT_STORE_CORRUPT", "Unsafe recovery registry file.");
+      const registry = await readRegistryUnlocked();
+      const ids = await listIdentityIdsUnlocked();
+      const byId = new Map(registry.checkpoints.map(entry=>[entry.checkpoint_id,entry]));
+      if (ids.length !== registry.checkpoints.length || ids.some(id=>!byId.has(id)) ||
+          ids.includes(target.checkpoint_id) || byId.has(target.checkpoint_id))
+        throw checkpointError("LEGACY_CHECKPOINT_PHYSICAL_EVIDENCE_INCOMPLETE", "Identity/registry mismatch or target checkpoint exists.");
+      const identityManifests = new Map(), contentIds = new Set();
+      for (const id of ids) {
+        const identity = await readIdentity(id), entry = byId.get(id);
+        const expected = registryEntryFromIdentity(identity);
+        if (canonicalJson({...entry,state:"active",deleted_at:null}) !== canonicalJson(expected) ||
+            [target.operation_id,target.child_operation_id].includes(identity.provenance_operation_id))
+          throw checkpointError("LEGACY_CHECKPOINT_PHYSICAL_EVIDENCE_INCOMPLETE", "Unexpected checkpoint provenance or registry mismatch.");
+        contentIds.add(identity.checkpoint_content_id);
+        if(identityManifests.size < DEV_CHECKPOINT_MANIFEST_CACHE_ENTRIES) identityManifests.set(id,identity);
+      }
+      const contentEntries = await readdir(paths.content,{withFileTypes:true});
+      if (contentEntries.length !== contentIds.size || contentEntries.some(entry=>
+          !entry.isFile() || entry.isSymbolicLink() || !/^[a-f0-9]{64}\.json$/u.test(entry.name) ||
+          !contentIds.has(entry.name.slice(0,-5))))
+        throw checkpointError("LEGACY_CHECKPOINT_PHYSICAL_EVIDENCE_INCOMPLETE", "Unexplained content manifest or missing content.");
+      const statistics = await storeStatisticsUnlocked(registry,{verify:true,identityManifests});
+      if (statistics.reclaimable_blob_count !== 0)
+        throw checkpointError("LEGACY_CHECKPOINT_PHYSICAL_EVIDENCE_INCOMPLETE", "Unexplained unreferenced CAS blobs.");
+      await assertAuthority();
+      return Object.freeze({checkpoint_id:target.checkpoint_id,workspace_id:target.workspace_id,terminal_hash:target.terminal_hash,
+        exclusive_store_lock:true,original_owner_quiescent:true,publishers_quiescent:true,produced_link_absent:true,
+        identity_absent:true,registry_entry_absent:true,cas_integrity_verified:true,unexplained_orphans:0,
+        registry_revision:registry.revision,inventory_sha256:sha256Text(canonicalJson({
+          registry,content_ids:[...contentIds].sort(),blobs:statistics.blobs.map(({sha256,bytes})=>({sha256,bytes})).sort((a,b)=>a.sha256.localeCompare(b.sha256)),
+        }))});
+    } finally {
+      await releaseStoreLock(handle,paths.lock);
+    }
+  }
+
   async function inspectOperationEffect(started) {
     if (!isObject(started)) return { outcome: "ambiguous_effect", reconciliation_required: true };
     if (started.operation_type === "checkpoint_create" || started.operation_type === "checkpoint_transaction_recovery_capture") {
@@ -1629,6 +1758,7 @@ export function createDevCheckpointService({
     inspectStatusWithRecoveryOwners,
     initialize,
     inspectOperationEffect,
+    inspectLegacyRecoveryStore,
     captureInternalTransactionRecovery,
     loadInternalTransactionCheckpoint,
     readInternalBlob,

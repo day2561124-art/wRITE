@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFile, lstat, mkdir, mkdtemp, opendir, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { copyFile, lstat, mkdir, mkdtemp, opendir, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,7 +9,9 @@ import { assertAllowedPathPolicy, assertExistingSafePath, decodeText, isExcluded
   isSupportedTextPath } from "./mcp-development-readonly-tools.mjs";
 import { controlledProcessEnvironment, redactProcessOutput } from "./process-control.mjs";
 
-const exec = promisify(execFile);
+import { execWithBoundedPipeDrain } from "./nexa-appcontainer-pipe-drain.mjs";
+const execFileAsync = promisify(execFile);
+const exec = (file, args, options) => execWithBoundedPipeDrain(file, args, options, { execute: execFileAsync });
 const runnerSource = fileURLToPath(new URL("../../scripts/mcp-powershell-appcontainer.cs", import.meta.url));
 const fileBytes = 256 * 1024;
 const outputBytes = 12 * 1024;
@@ -104,15 +106,44 @@ async function stageNodeToolchain(target) {
   await writeFile(path.join(target, "npm.cmd"), '@"%~dp0node.exe" "%~dp0npm\\bin\\npm-cli.js" %*\r\n', { flag: "wx" });
 }
 
+// Internal runner selection only. Do not expose reviewedGit or fixed mode
+// flags via the PowerShell capability schema. Release configuration owns the
+// approved manifest and source directory; workspace content cannot select them.
+export function fixedMultiProjectRunnerOptions({fixedMultiProjectCore=false,fixedMultiProjectGit=false,
+  fixedHermeticCore=false,fixedVerificationManifest=false,fixedJfixCore=false,fixedJfixGit=false,toolchain,reviewedGit}={}) {
+  const flags=[fixedMultiProjectCore,fixedMultiProjectGit,fixedHermeticCore,fixedVerificationManifest,fixedJfixCore,fixedJfixGit];
+  const git=fixedMultiProjectGit||fixedJfixGit;
+  if(flags.some(x=>typeof x!=="boolean")||flags.filter(Boolean).length>1)
+    throw new Error("INVALID_FIXED_APPCONTAINER_PLAN");
+  if (git) {
+    if(toolchain!=="node+reviewed_git"||!reviewedGit||
+      typeof reviewedGit.sourceRoot!=="string"||!path.isAbsolute(reviewedGit.sourceRoot)||
+      !Buffer.isBuffer(reviewedGit.manifestBytes)||
+      !/^[a-f0-9]{64}$/u.test(reviewedGit.approvedManifestSha256??""))
+      throw new Error("REVIEWED_GIT_CONFIGURATION_REQUIRED");
+  } else if (reviewedGit!==undefined||toolchain==="node+reviewed_git") {
+    throw new Error("INVALID_SANDBOX_TOOLCHAIN");
+  }
+  if(toolchain!==undefined&&toolchain!=="node"&&toolchain!=="node+reviewed_git")
+    throw new Error("INVALID_SANDBOX_TOOLCHAIN");
+  if(flags.some(Boolean)&&!git&&toolchain!=="node")throw new Error("INVALID_FIXED_APPCONTAINER_PLAN");
+  return Object.freeze({
+    fixedNode:flags.some(Boolean),git,
+    runnerMode:fixedMultiProjectCore?"fixed-multi-project-core":fixedMultiProjectGit?"fixed-multi-project-git":
+      fixedJfixCore?"fixed-jfix-core":fixedJfixGit?"fixed-jfix-git":
+      fixedHermeticCore?"fixed-hermetic-core":fixedVerificationManifest?"fixed-verification-manifest":null,
+    executionMode:git?"fixed_node_git":"fixed_node",
+  });
+}
+
 export async function prepareAppContainerPowerShell({ context, cwd, command, timeoutMs,
-  sandbox_paths = [], sandbox_directories = [], output_paths = [], toolchain, fixedHermeticCore = false, fixedVerificationManifest = false }) {
+  sandbox_paths = [], sandbox_directories = [], output_paths = [], toolchain, fixedHermeticCore = false, fixedVerificationManifest = false,
+  fixedMultiProjectCore=false,fixedMultiProjectGit=false,fixedJfixCore=false,fixedJfixGit=false,reviewedGit }) {
   if (process.platform !== "win32" || process.arch !== "x64") throw new Error("WINDOWS_APPCONTAINER_UNAVAILABLE");
-  if (toolchain !== undefined && toolchain !== "node") throw new Error("INVALID_SANDBOX_TOOLCHAIN");
-  // Internal fixed verification only: no caller-selected executable or arguments.
-  const fixedNode = fixedHermeticCore === true || fixedVerificationManifest === true;
-  if (typeof fixedHermeticCore !== "boolean" || typeof fixedVerificationManifest !== "boolean"
-    || (fixedHermeticCore && fixedVerificationManifest)
-    || (fixedNode && (toolchain !== "node" || cwd !== context.root || output_paths.length !== 0 || sandbox_directories.length !== 0))) {
+  const runnerOptions=fixedMultiProjectRunnerOptions({fixedHermeticCore,fixedVerificationManifest,
+    fixedMultiProjectCore,fixedMultiProjectGit,fixedJfixCore,fixedJfixGit,toolchain,reviewedGit});
+  const fixedNode=runnerOptions.fixedNode;
+  if (fixedNode && (cwd !== context.root || output_paths.length !== 0 || sandbox_directories.length !== 0)) {
     throw new Error("INVALID_FIXED_APPCONTAINER_PLAN");
   }
   // The maintenance entrypoint resolves cwd with realpath. Use the same
@@ -125,13 +156,18 @@ export async function prepareAppContainerPowerShell({ context, cwd, command, tim
   if (Buffer.byteLength(JSON.stringify(outputs.map(output => output.name))) > 4096) throw new Error("SANDBOX_OUTPUT_PATH_LIMIT");
   const relativeCwd = path.relative(workspaceRoot, canonicalCwd) || ".";
   if (relativeCwd !== ".") relativePath(workspaceRoot, relativeCwd);
-  const root = await mkdtemp(path.join(os.tmpdir(), "nexa-pi-shell-"));
-  const stage = path.join(root, "stage");
-  const work = path.join(stage, "work");
-  const runner = path.join(root, "runner.exe");
+  const tempParent = path.resolve(os.tmpdir());
+  const bootstrap = await mkdtemp(path.join(tempParent, "nexa-pi-shell-"));
+  const bootstrapIdentity = await lstat(bootstrap, { bigint: true });
+  const gitVolume = path.parse(tempParent).root;
+  let root = bootstrap, rootIdentity = bootstrapIdentity;
+  let stage = path.join(root, "stage");
+  let work = path.join(stage, "work");
+  let runner = path.join(root, "runner.exe");
   const commandHash = hash(command);
   const before = new Map();
   const inputManifest = [];
+  let gitEvidence;
   const env = controlledProcessEnvironment();
   const windows = env.SystemRoot ?? env.SYSTEMROOT ?? env.WINDIR;
   // A native runner failure is not evidence that the same-account profile
@@ -160,19 +196,61 @@ export async function prepareAppContainerPowerShell({ context, cwd, command, tim
     } while (Date.now() < deadline);
     throw new Error("APPCONTAINER_PROFILE_CLEANUP_UNVERIFIED");
   };
-  const cleanup = async () => {
-    const info = await lstat(root).catch(error => {
+  const { createBoundedCleanup } = await import("./nexa-appcontainer-cleanup-deadline.mjs");
+  const checkOwnedRoot = async (target, identity, shortGit) => {
+    const info = await lstat(target, { bigint: true }).catch(error => {
       if (error.code === "ENOENT") return null;
       throw error;
     });
-    if (!info) return;
-    if (path.dirname(path.resolve(root)) !== path.resolve(os.tmpdir()) || !path.basename(root).startsWith("nexa-pi-shell-")
-      || !info.isDirectory() || info.isSymbolicLink()) throw new Error("SANDBOX_CLEANUP_PATH_MISMATCH");
-    await awaitGuardianCleanup();
-    await rm(root, { recursive: true, force: true, maxRetries: 4 });
+    if (!info) return false;
+    const parent = shortGit ? gitVolume : tempParent;
+    const name = path.basename(target);
+    if (path.relative(parent, path.dirname(target)) !== ""
+      || !(shortGit ? /^nexa-pi-git-[a-f0-9]{32}$/u.test(name) : name.startsWith("nexa-pi-shell-"))
+      || !info.isDirectory() || info.isSymbolicLink()
+      || !identity || info.ino === 0n || info.ino !== identity.ino || info.dev !== identity.dev
+      || path.relative(target, await realpath(target)) !== "")
+      throw new Error("SANDBOX_CLEANUP_PATH_MISMATCH");
+    return true;
   };
+  const cleanup = createBoundedCleanup({
+    checkRoot: async () => {
+      const active = await checkOwnedRoot(root, rootIdentity, root !== bootstrap);
+      const compile = root === bootstrap ? active : await checkOwnedRoot(bootstrap, bootstrapIdentity, false);
+      return active || compile;
+    },
+    verifyGuardian: awaitGuardianCleanup,
+    removeRoot: async () => {
+      if (await checkOwnedRoot(root, rootIdentity, root !== bootstrap))
+        await rm(root, { recursive: true, force: true, maxRetries: 4 });
+      if (root !== bootstrap && await checkOwnedRoot(bootstrap, bootstrapIdentity, false))
+        await rm(bootstrap, { recursive: true, force: true, maxRetries: 4 });
+    },
+  });
   try {
     if (!windows || !path.isAbsolute(windows)) throw new Error("WINDOWS_APPCONTAINER_UNAVAILABLE");
+    const compiler = path.join(windows, "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe");
+    const compileRunner = () => exec(compiler, ["/nologo", "/target:exe", "/platform:x64", "/out:" + runner, runnerSource],
+      { cwd: bootstrap, env, windowsHide: true, timeout: 30_000, maxBuffer: 65_536 });
+    if (runnerOptions.git) {
+      await compileRunner();
+      const { randomUUID } = await import("node:crypto");
+      const candidate = path.join(gitVolume, "nexa-pi-git-" + randomUUID().replaceAll("-", ""));
+      // Only adopt a newly provisioned root after the native helper verifies
+      // exclusive creation and its protected owner/DACL. An ambiguous result
+      // must not cause the host to delete or populate an unverified path.
+      await exec(runner, ["--create-fixed-git-root", candidate],
+        { cwd: bootstrap, env, windowsHide: true, timeout: 15_000, maxBuffer: 4096 });
+      root = candidate;
+      rootIdentity = null;
+      rootIdentity = await lstat(root, { bigint: true });
+      if (!await checkOwnedRoot(root, rootIdentity, true)) throw new Error("FIXED_GIT_ROOT_UNAVAILABLE");
+      const compiled = runner;
+      runner = path.join(root, "runner.exe");
+      await writeFile(runner, await readFile(compiled), { flag: "wx" });
+      stage = path.join(root, "stage");
+      work = path.join(stage, "work");
+    }
     await mkdir(path.join(work, relativeCwd), { recursive: true });
     await mkdir(path.join(stage, "temp"));
     let total = 0;
@@ -197,16 +275,28 @@ export async function prepareAppContainerPowerShell({ context, cwd, command, tim
       }
     }
     await writeFile(path.join(stage, "command.txt"), command, { flag: "wx" });
-    if (toolchain === "node") await stageNodeToolchain(path.join(root, "tools"));
-    const compiler = path.join(windows, "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe");
-    await exec(compiler, ["/nologo", "/target:exe", "/platform:x64", `/out:${runner}`, runnerSource],
-      { cwd: root, env, windowsHide: true, timeout: 30_000, maxBuffer: 65_536 });
+    if (toolchain === "node" || runnerOptions.git) await stageNodeToolchain(path.join(root, "tools"));
+    if (runnerOptions.git) {
+      // Load only the release-owned module. Do not import from staged work.
+      const {stageReviewedGitToolchain}=await import("./nexa-reviewed-git-toolchain.mjs");
+      const tools=path.join(root,"tools");
+      const staged=await stageReviewedGitToolchain({sourceRoot:reviewedGit.sourceRoot,
+        manifestBytes:reviewedGit.manifestBytes,approvedManifestSha256:reviewedGit.approvedManifestSha256,
+        stageParent:tools});
+      const gitRoot=path.join(tools,"reviewed-git");
+      await rename(staged.root,gitRoot);
+      gitEvidence=Object.freeze({git_toolchain_manifest_sha256:staged.manifest_sha256,
+        git_toolchain_version:staged.version,git_toolchain_file_count:staged.file_count});
+    }
+    if (!runnerOptions.git) await compileRunner();
   } catch (error) {
     await cleanup();
     throw error;
   }
   const manifest = { input_manifest_sha256: hash(JSON.stringify(inputManifest)), input_file_count: inputManifest.length,
-    ...(toolchain ? { toolchain } : {}), ...(fixedNode ? { execution_mode: "fixed_node" } : {}) };
+    ...(toolchain ? { toolchain } : {}), ...(fixedNode ? { execution_mode: runnerOptions.executionMode } : {}),
+    ...((fixedMultiProjectCore||fixedMultiProjectGit||fixedJfixCore||fixedJfixGit)?{runner_mode:runnerOptions.runnerMode}:{}),
+    ...gitEvidence };
   const run = async () => {
     const start = Date.now();
     const base = { elevated: false, command_sha256: commandHash, cwd, timeout_ms: timeoutMs,
@@ -215,8 +305,7 @@ export async function prepareAppContainerPowerShell({ context, cwd, command, tim
     let facts;
     try {
       const runnerArgs = [stage, relativeCwd, String(timeoutMs)];
-      if (fixedHermeticCore) runnerArgs.push("fixed-hermetic-core");
-      if (fixedVerificationManifest) runnerArgs.push("fixed-verification-manifest");
+      if (runnerOptions.runnerMode) runnerArgs.push(runnerOptions.runnerMode);
       const { stdout, stderr } = await exec(runner, runnerArgs,
         { cwd: root, env, windowsHide: true, timeout: timeoutMs + 40_000, maxBuffer: 65_536 });
       if (stderr) throw new Error("APPCONTAINER_CLEANUP_UNVERIFIED");
