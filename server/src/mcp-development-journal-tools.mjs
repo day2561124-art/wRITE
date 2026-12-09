@@ -32,7 +32,7 @@ import { TRPG_LAUNCH_RESOLUTION, TRPG_LAUNCH_RESOLUTION_TOOL, TRPG_LAUNCH_OUTCOM
 import { restartResolutionKind, restartResolutionTool, restartParentId, restartChildId, validateRestartProof, validateRestartResolution } from "./mcp-trpg-gateway-restart-resolution.mjs";
 import { TRPG_RESUME_KIND, TRPG_RESUME_TOOL, TRPG_RESUME_RESULT, trpgResumeProofs, validateTrpgResumeResolution, verifyTrpgResumeEvidence } from "./mcp-trpg-supervisor-resume-resolution.mjs";
 import { isPowerShellPreDispatchFailure } from "./mcp-powershell-predispatch-failure.mjs";
-import { SCOPED_TEST_REJECTION_KIND, SCOPED_TEST_REJECTION_TOOL, validateScopedTestRejectionResolution, inspectReviewedScopedTestSource } from "./mcp-scoped-test-rejection-recovery.mjs";
+import { SCOPED_TEST_REJECTION_KIND, SCOPED_TEST_REJECTION_TOOL, validateScopedTestRejectionResolution, inspectReviewedScopedTestSource, isScopedTestPreDispatchFailure } from "./mcp-scoped-test-rejection-recovery.mjs";
 import { isJournalIsolationFailure, journalIncident, journalIsolationError, journalIsolationOverlaps,
   journalOperationScope } from "./mcp-development-journal-isolation.mjs";
 import { projectPaths, projectRoot } from "./project-paths.mjs";
@@ -2321,7 +2321,7 @@ export function createDevOperationJournalService({
             ||e.tool_name!==(scopedTestRejection?SCOPED_TEST_REJECTION_TOOL:interruptedLauncher?"pi.journal.resolve_completed_powershell":"pi.journal.resolve_integration_preflight")||e.result?.resolution_record!==canonicalJson(input)
             ||e.diagnostic.hostname!==os.hostname()||e.diagnostic.owner_pid!==process.pid&&isProcessRunning(e.diagnostic.owner_pid);
         }))throw new Error("RESOLUTION_OWNER_STILL_ACTIVE");
-      if(scopedTestRejection)await inspectReviewedScopedTestSource();
+      if(scopedTestRejection)await inspectReviewedScopedTestSource(input);
       else if(interruptedLauncher)await inspectInterruptedLauncherEvidence(snapshot.events,input);
       else await inspectIntegrationPreflightEvidence(input);
     };
@@ -2757,11 +2757,11 @@ function verifiedMcpTestResult(events,started,terminal) {
         return completedAppContainerChild(child, terminal);
       };
       const dispatchEvidenceChanged = new Error("POWERSHELL_DISPATCH_EVIDENCE_CHANGED");
-      const recordFailure = async (noEffect, childWitness = false) => {
+      const recordFailure = async (noEffect, childWitness = false, testWitness = false) => {
         try {
           return await fail(admission.operation_id, {
             result: { outcome: noEffect ? "failed_no_effect" : "ambiguous_effect", reconciliation_required: !noEffect },
-            beforeAppend: shell && noEffect ? snapshot => {
+            beforeAppend: (shell || testWitness) && noEffect ? snapshot => {
               const children = childStarts(snapshot.events);
               if (childWitness ? !witnessedNoEffectChild(snapshot.events, children) : children.length !== 0) throw dispatchEvidenceChanged;
             } : undefined,
@@ -2795,6 +2795,10 @@ function verifiedMcpTestResult(events,started,terminal) {
             && !childStarts(verification.events).length);
           throw error;
         }
+        if (isScopedTestPreDispatchFailure(error, admission)) {
+          await recordFailure(childStarts(verification.events).length === 0, false, true);
+          throw error;
+        }
         if (checkpointFailure) {
           await recordCheckpointFailureHere(verification, error);
           throw error;
@@ -2821,13 +2825,14 @@ function verifiedMcpTestResult(events,started,terminal) {
         } else {
         const childWitness = shell && witnessedNoEffectChild(verification.events, children);
         const isolationRejected = children.length === 0 && isJournalIsolationFailure(value);
-        const noEffect = isolationRejected || (shell ? childWitness || children.length === 0 && isPowerShellPreDispatchFailure(value, admission)
+        const testWitness = children.length === 0 && isScopedTestPreDispatchFailure(value, admission);
+        const noEffect = testWitness || isolationRejected || (shell ? childWitness || children.length === 0 && isPowerShellPreDispatchFailure(value, admission)
           : (children.length === 0 && ["dev_create_file", "dev_apply_patch"].includes(context.tool_name))
           || (children.length === 0 && isWorkstreamPrewriteFailure(value, {tool_name: context.tool_name, operation_id: admission.operation_id}))
           || children.length > 0 && children.every((child) => verification.events.some((event) =>
           event.operation_id === child.operation_id && terminalStageSet.has(event.stage)
           && ["failed_no_effect", "no_effect_observed"].includes(event.result?.outcome))));
-        await recordFailure(noEffect, childWitness);
+        await recordFailure(noEffect, childWitness, testWitness);
         }
       } else {
         const verification = await verify();

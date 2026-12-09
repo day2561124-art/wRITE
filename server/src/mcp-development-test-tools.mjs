@@ -11,6 +11,7 @@ import {
 } from "./process-control.mjs";
 import { projectRoot, releaseRoot } from "./project-paths.mjs";
 import { loadProductionMultiProjectRelease } from "./nexa-multi-project-verification.mjs";
+import { markScopedTestPreDispatchFailure } from "./mcp-scoped-test-rejection-recovery.mjs";
 import { isFixedIsolatedSuite, isMultiProjectIsolatedSuite, runFixedIsolatedVerification } from "./mcp-fixed-isolated-verification.mjs";
 import { buildDevelopmentVerificationManifest } from "./mcp-verification-manifest.mjs";
 import { workspaceExecutionProvenance } from "./mcp-development-readonly-tools.mjs";
@@ -586,11 +587,11 @@ export function createDevTestRunner({
     const { usesScopedAdminDispatcherRoot } = await import("./mcp-powershell-maintenance-tools.mjs");
     const scoped = usesScopedAdminDispatcherRoot();
     if (isMultiProjectIsolatedSuite(input?.suite) && (!scoped || multiProjectRelease?.enabled !== true)) {
-      throw Object.assign(new Error("MULTI_PROJECT_VERIFICATION_DISABLED"),{code:"MULTI_PROJECT_VERIFICATION_DISABLED"});
+      throw markScopedTestPreDispatchFailure(Object.assign(new Error("MULTI_PROJECT_VERIFICATION_DISABLED"),{code:"MULTI_PROJECT_VERIFICATION_DISABLED"}));
     }
     if (scoped && !isFixedIsolatedSuite(input?.suite)) {
-      throw Object.assign(new Error("Use workspace.powershell_isolated to test under the scoped dispatcher."),
-        { code: "ISOLATED_VERIFICATION_REQUIRED" });
+      throw markScopedTestPreDispatchFailure(Object.assign(new Error("Use workspace.powershell_isolated to test under the scoped dispatcher."),
+        { code: "ISOLATED_VERIFICATION_REQUIRED" }));
     }
     const startedAt = Date.now();
     const suite = input?.suite;
