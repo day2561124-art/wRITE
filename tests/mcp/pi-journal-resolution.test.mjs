@@ -337,3 +337,113 @@ test('reviewed test rejection never resolves an unrelated or empty Journal',asyn
  await assert.rejects(j.resolveScopedTestRejectionMutation(input),/UNSAFE_SCOPED_TEST_REJECTION_RESOLUTION/);
  assert.equal((await j.status()).latest_sequence,0);
 });
+
+import {preserveScopedTestPreDispatchFailure} from '../../server/src/mcp-scoped-test-rejection-recovery.mjs';
+import {fingerprintMcpMutationRequest as scopedFingerprint} from '../../server/src/mcp-operation-reconciliation-context.mjs';
+import {createDevTestRunner as scopedTestRunner} from '../../server/src/mcp-development-test-tools.mjs';
+import {rm as scopedRm} from 'node:fs/promises';
+import scopedFs from 'node:fs';
+import {syncBuiltinESMExports as scopedSync} from 'node:module';
+async function scopedRejectionFixture(t) {
+ const root=await mkdtemp(path.join(os.tmpdir(),'scoped-test-predispatch-'));
+ t.after(()=>scopedRm(root,{recursive:true,force:true}));
+ const storageRoot=path.join(root,'journal'),j=createDevOperationJournalService({storageRoot});
+ const input={suite:'mcp_multi_project_git'};
+ const run=scopedTestRunner({multiProjectRelease:{enabled:false}});
+ const context=key=>({tool_name:'dev_run_tests',reconciliation_key:key,
+   request_fingerprint_sha256:scopedFingerprint('dev_run_tests',input)});
+ const response=error=>preserveScopedTestPreDispatchFailure(error,{isError:true,content:[{type:'text',text:error.message}]});
+ return {j,storageRoot,input,run,context,response};
+}
+test('actual disabled multi-project gate leaves a healthy journal for thrown and wrapped rejection',async t=>{
+ const f=await scopedRejectionFixture(t);
+ for(const wrapped of [false,true]){
+  const c=f.context('scoped-gate-'+wrapped);
+  if(wrapped){const r=await f.j.executeReconciled(c,()=>f.run(f.input).catch(f.response));assert.equal(r.value.isError,true);}
+  else await assert.rejects(f.j.executeReconciled(c,()=>f.run(f.input)),{code:'MULTI_PROJECT_VERIFICATION_DISABLED'});
+  const cold=createDevOperationJournalService({storageRoot:f.storageRoot});
+  const r=await cold.executeReconciled(c,()=>assert.fail('must not replay'));
+  assert.equal(r.reconciled,true);assert.equal(r.operation.reconciliation_state,'no_effect');
+  assert.equal(r.operation.original_result.outcome,'failed_no_effect');assert.equal(r.operation.automatic_replay_allowed,false);
+  assert.equal((await cold.status()).health,'healthy');
+ }
+ assert.equal((await f.j.verify()).events.length,4);
+});
+test('scoped test error text, serialized witness and cross-operation reuse remain uncertain',async t=>{
+ for(const kind of ['text','serialized','reuse']){
+  const f=await scopedRejectionFixture(t);let result;
+  if(kind==='reuse'){
+   let saved;
+   await f.j.executeReconciled(f.context('scoped-original'),async()=>saved=await f.run(f.input).catch(f.response));
+   result=await f.j.executeReconciled(f.context('scoped-reuse'),()=>saved);
+  }else result=await f.j.executeReconciled(f.context('scoped-'+kind),async()=>kind==='text'
+   ?{isError:true,content:[{type:'text',text:'MULTI_PROJECT_VERIFICATION_DISABLED'}]}
+   :JSON.parse(JSON.stringify(await f.run(f.input).catch(f.response))));
+  assert.equal(result.operation.reconciliation_state,'recovery_required');
+  assert.equal((await f.j.status()).health,'degraded');
+ }
+});
+test('scoped rejection with a child and a child admitted at terminal CAS cannot prove no effect',async t=>{
+ for(const race of [false,true]){
+  const f=await scopedRejectionFixture(t);
+  const peer=createDevOperationJournalService({storageRoot:f.storageRoot});
+  const child=async()=>{const r=await peer.begin({operation_type:'test_run',tool_name:'dev_run_tests'});
+   await peer.complete(r.operation_id,{result:{outcome:'intended_effect_observed'}});};
+  const original=scopedFs.promises.open;let armed=false,injected=false;
+  if(race){scopedFs.promises.open=async function(file,...args){
+   if(armed&&String(file)===path.join(f.storageRoot,'append.lock')){
+    armed=false;await child();injected=true;
+   }return original.call(this,file,...args);
+  };scopedSync();}
+  let r;
+  try{r=await f.j.executeReconciled(f.context('scoped-child-'+race),async()=>{
+   const response=await f.run(f.input).catch(f.response);
+   if(race)armed=true;else await child();
+   return response;
+  });}finally{if(race){scopedFs.promises.open=original;scopedSync();}}
+  if(race)assert.equal(injected,true);
+  assert.equal(r.operation.reconciliation_state,'recovery_required');
+  assert.equal(r.operation.original_result.outcome,'ambiguous_effect');
+ }
+});
+
+import { REVIEWED_MP3_SCOPED_TEST_REJECTION as reviewedMP3Test } from '../../server/src/mcp-scoped-test-rejection-recovery.mjs';
+test('reviewed MP3 scoped-test rejection binds only its own claim, receipt and source profile',()=>{
+ const p=reviewedMP3Test;
+ const workspace_id='dev_workspace_4aad67eb4e724ba593611c6a',workstream_id='dev_workstream_20261208-113039_1925d591e176';
+ const key='pi-authorized-c41b9cf7598f32a493645f646a4b7e5c0e57c7aacd41dd621e07820afcea4d5d';
+ const common={workspace_id,workstream_id,operation_id:p.operation_id,operation_type:'mcp_mutation',tool_name:'dev_run_tests',
+  request_fingerprint_sha256:p.fingerprint,reconciliation_key:key,targets:[],parent_operation_id:null,diagnostic:{hostname:'fixture',owner_pid:123}};
+ const started={...common,sequence:74143,event_hash:p.start_hash,stage:'operation_started'};
+ const terminal={...common,sequence:74144,event_hash:p.terminal_hash,stage:'operation_failed',result:{outcome:'ambiguous_effect',reconciliation_required:true}};
+ const projection={workspace_id,workstream_id,operation_type:'pi_execution_projection',stage:'operation_completed'};
+ const action={capability:'verification.focused',step_id:'verify-postseal',idempotency_key:key,input:{suite:'mcp_pi_postseal'}};
+ const claim={...projection,sequence:74142,event_hash:p.claim_hash,execution_projection:{revision:7,projection_hash:'fixture-projection',
+  state:{operation_id:'fixture-operation'},command:{type:'tool_call_started'},intent:{requested_actions:[action]},
+  runtime:{owner:{hostname:'fixture',pid:123},active_call:{mutation:true,step_id:'verify-postseal',idempotency_key:key,input_hash:'fixture-input'}}}};
+ const receipt={...projection,sequence:74146,event_hash:p.receipt_hash,execution_projection:{revision:8,previous_projection_hash:'fixture-projection',
+  state:{operation_id:'fixture-operation',status:'DECISION_REQUIRED',completed_steps:[]},runtime:{owner:null,active_call:null},
+  command:{type:'decision_requested',code:'TOOL_REPORTED_FAILURE',receipt:{step_id:'verify-postseal',input_hash:'fixture-input',original_response_available:true,
+   evidence:{isError:true,_meta:{operation_id:p.operation_id,reconciliation_key:key},content:[{type:'text',text:p.error}]}}}}};
+ const events=[claim,started,terminal,receipt],input={resolution_kind:SCOPED_TEST_REJECTION_KIND,operation_id:p.operation_id,
+  expected_terminal_hash:p.terminal_hash,request_fingerprint_sha256:p.fingerprint,decision_owner:'GPT',decision_id:'gpt-fixture',reason:'Exact rejected test receipt'};
+ assert.equal(validateScopedTestRejectionResolution(events,input).terminal,terminal);
+ const invalid=[
+  e=>e[0].event_hash=reviewedTest.claim_hash,
+  e=>e[0].execution_projection.runtime.active_call.step_id='focused-test',
+  e=>e[3].event_hash=reviewedTest.receipt_hash,
+  e=>e.pop(),
+  e=>e[0].execution_projection.intent.requested_actions[0].input.suite='all',
+  e=>e[1].event_hash='0'.repeat(64),
+  e=>e[2].result.outcome='intended_effect_observed',
+  e=>e[3].execution_projection.command.receipt.evidence.content[0].text='some other error',
+  e=>e[3].execution_projection.command.receipt.evidence.isError=false,
+  e=>e[3].execution_projection.state.completed_steps.push('verify-postseal'),
+  e=>e[3].execution_projection.runtime.owner={pid:123},
+  e=>e.push({parent_operation_id:p.operation_id,stage:'operation_started',operation_type:'test_evidence'}),
+  e=>e.push({...e[2]}),
+ ];
+ for(const mutate of invalid){const copy=structuredClone(events);mutate(copy);assert.throws(()=>validateScopedTestRejectionResolution(copy,input),/UNSAFE_SCOPED_TEST_REJECTION_RESOLUTION/);}
+ for(const change of [{operation_id:'different-operation'},{operation_id:reviewedTest.operation_id},{decision_owner:'Pi'},{force:true},{expected_terminal_hash:'0'.repeat(64)}])
+  assert.throws(()=>validateScopedTestRejectionResolution(events,{...input,...change}),/UNSAFE_SCOPED_TEST_REJECTION_RESOLUTION/);
+});

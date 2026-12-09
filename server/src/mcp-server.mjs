@@ -13,6 +13,7 @@ const parentPiInspection = process.argv.includes('--pi-parent-inspection')
   : null;
 import { preserveWorkstreamPrewriteFailure } from "./mcp-workstream-prewrite-failure.mjs";
 import { markPowerShellPreDispatchFailure, preservePowerShellPreDispatchFailure } from "./mcp-powershell-predispatch-failure.mjs";
+import { preserveScopedTestPreDispatchFailure } from "./mcp-scoped-test-rejection-recovery.mjs";
 import { chatgpt_bridge_save_settlement_report } from "./mcp-direct-pasted-chapter-settlement-wrapper.mjs";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -1238,6 +1239,7 @@ async function auditedToolCall(tool, args, actor, authentication) {
     preserveWorkstreamPrewriteFailure(error, result);
     preserveJournalIsolationFailure(error, result);
     preservePowerShellPreDispatchFailure(error, result);
+    preserveScopedTestPreDispatchFailure(error, result);
   }
 
   const after = await traceSpan('audit.snapshot_after',()=>auditSnapshotMap());

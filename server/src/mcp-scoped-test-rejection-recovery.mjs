@@ -1,11 +1,35 @@
-// Read-only proof for the one reviewed R10 scoped-test rejection.
+// Read-only proofs for explicitly reviewed scoped-test rejections.
 // Exact event pins are evidence, not authority. Journal verification must
 // validate the actual event chain before calling this function.
 import {createHash} from "node:crypto";
 import {lstat,readFile} from "node:fs/promises";
 import {fileURLToPath} from "node:url";
 import path from "node:path";
-import {fingerprintMcpMutationRequest} from "./mcp-operation-reconciliation-context.mjs";
+import {fingerprintMcpMutationRequest,getMcpOperationReconciliationContext} from "./mcp-operation-reconciliation-context.mjs";
+
+// In-process witness, minted only at the two pre-execution policy gates.
+// Error strings, JSON metadata and missing child events cannot mint a proof.
+const rejectionProofs=new WeakMap();
+export function markScopedTestPreDispatchFailure(error) {
+  const c=getMcpOperationReconciliationContext();
+  if(error instanceof Error&&["ISOLATED_VERIFICATION_REQUIRED","MULTI_PROJECT_VERIFICATION_DISABLED"].includes(error.code)
+    &&c?.tool_name==="dev_run_tests"&&c.operation_id&&c.reconciliation_key
+    &&/^[a-f0-9]{64}$/u.test(c.request_fingerprint_sha256??""))
+    rejectionProofs.set(error,Object.freeze({operation_id:c.operation_id,key:c.reconciliation_key,
+      fingerprint:c.request_fingerprint_sha256,tool_name:c.tool_name}));
+  return error;
+}
+export function preserveScopedTestPreDispatchFailure(error,response) {
+  const proof=rejectionProofs.get(error);
+  if(proof&&response?.isError===true)rejectionProofs.set(response,proof);
+  return response;
+}
+export function isScopedTestPreDispatchFailure(value,admission) {
+  const p=rejectionProofs.get(value),c=getMcpOperationReconciliationContext();
+  return !!p&&c?.tool_name==="dev_run_tests"&&p.tool_name===c.tool_name
+    &&p.operation_id===admission?.operation_id&&p.operation_id===c.operation_id
+    &&p.key===c.reconciliation_key&&p.fingerprint===c.request_fingerprint_sha256;
+}
 
 export const SCOPED_TEST_REJECTION_KIND="reviewed_scoped_test_rejection_v1";
 export const SCOPED_TEST_REJECTION_TOOL="pi.journal.resolve_scoped_test_rejection";
@@ -21,8 +45,28 @@ export const REVIEWED_SCOPED_TEST_REJECTION=Object.freeze({
   error:"Use workspace.powershell_isolated to test under the scoped dispatcher.",
 });
 const fail=()=>{throw Object.assign(new Error("UNSAFE_SCOPED_TEST_REJECTION_RESOLUTION"),{code:"UNSAFE_SCOPED_TEST_REJECTION_RESOLUTION"});};
+
+export const REVIEWED_MP3_SCOPED_TEST_REJECTION=Object.freeze({
+  operation_id:"dev_operation_507ff902afd94cfd8a206f672f3661de",
+  start_hash:"fd644c0f57b8913440e5d1befa42c871bee14cd3f4f63092c7ff6c5cea1b6976",
+  terminal_hash:"a124aca3b18b91ed68492934df2f4dd9c374c283159d133ef49aa1f657f635ee",
+  claim_hash:"33721a64e6430551be84b845ce16c9176cf0326eccd7b2c33b70a5d3a42f61b0",
+  receipt_hash:"c666734d11e678ed73e7bd1e6dc4bc5d69efded660cf9e8e29e7264a4161ac26",
+  fingerprint:"5af3414006927e2cb6dc980e98338a82977a6a074a875d7f1ca1088508582421",
+  runtime_commit:"f5c664007b2a8263b7e78fdd8794ee31ca7bc509",
+  source_blob:"4728071c4d5022c8b097cc168086eafb45dadcc0",
+  step_id:"verify-postseal",
+  error:"Use workspace.powershell_isolated to test under the scoped dispatcher.",
+});
+const reviewedProfiles=Object.freeze([REVIEWED_SCOPED_TEST_REJECTION,REVIEWED_MP3_SCOPED_TEST_REJECTION]);
+function reviewedProfile(input){
+  const p=reviewedProfiles.find(profile=>profile.operation_id===input?.operation_id);
+  if(!p)fail();
+  return p;
+}
+
 export function validateScopedTestRejectionResolution(events,input){
-  const p=REVIEWED_SCOPED_TEST_REJECTION;
+  const p=reviewedProfile(input);
   const exact=["resolution_kind","operation_id","expected_terminal_hash","request_fingerprint_sha256","decision_owner","decision_id","reason"].sort().join(",");
   if(!input||Object.keys(input).sort().join(",")!==exact
     ||input.resolution_kind!==SCOPED_TEST_REJECTION_KIND||input.operation_id!==p.operation_id
@@ -46,7 +90,7 @@ export function validateScopedTestRejectionResolution(events,input){
     ||claim.sequence!==started.sequence-1||terminal.sequence!==started.sequence+1||receipt.sequence!==terminal.sequence+2
     ||[claim,receipt].some(e=>e.stage!=="operation_completed"||e.operation_type!=="pi_execution_projection"
       ||e.workspace_id!==started.workspace_id||e.workstream_id!==started.workstream_id)
-    ||c?.command?.type!=="tool_call_started"||call?.mutation!==true||call?.step_id!=="focused-test"
+    ||c?.command?.type!=="tool_call_started"||call?.mutation!==true||call?.step_id!==(p.step_id??"focused-test")
     ||call?.idempotency_key!==started.reconciliation_key||c.runtime.owner?.hostname!==started.diagnostic.hostname
     ||c.runtime.owner?.pid!==started.diagnostic.owner_pid||action?.capability!=="verification.focused"
     ||action?.idempotency_key!==started.reconciliation_key||action?.input?.suite!=="mcp_pi_postseal"
@@ -66,8 +110,8 @@ export function validateScopedTestRejectionResolution(events,input){
 // For the trusted-host inspector only. The source path is a fixed sibling
 // of the installed reader's release directory, never supplied by the caller.
 // Do not require old release files for historical decoding after recovery.
-export async function inspectReviewedScopedTestSource(){
-  const p=REVIEWED_SCOPED_TEST_REJECTION;
+export async function inspectReviewedScopedTestSource(input){
+  const p=reviewedProfile(input);
   const releases=path.resolve(path.dirname(fileURLToPath(import.meta.url)),"../../..");
   if(process.platform!=="win32"||path.basename(releases)!=="releases")fail();
   let current=releases;
