@@ -447,3 +447,48 @@ test('reviewed MP3 scoped-test rejection binds only its own claim, receipt and s
  for(const change of [{operation_id:'different-operation'},{operation_id:reviewedTest.operation_id},{decision_owner:'Pi'},{force:true},{expected_terminal_hash:'0'.repeat(64)}])
   assert.throws(()=>validateScopedTestRejectionResolution(events,{...input,...change}),/UNSAFE_SCOPED_TEST_REJECTION_RESOLUTION/);
 });
+
+// Synthetic fragments only: production reconciliation still verifies the actual chain.
+import { REVIEWED_TRPG_SCOPED_TEST_REJECTION as reviewedTRPGTest } from '../../server/src/mcp-scoped-test-rejection-recovery.mjs';
+test('reviewed TRPG scoped-test rejection binds only its own claim, receipt, scope and suite',()=>{
+ const p=reviewedTRPGTest;
+ const workspace_id='dev_workspace_d43f251a989a40c59eaca312',workstream_id='dev_workstream_20261201-020948_ec6a56fc9920';
+ const key='pi-authorized-fe62f49b50bb4217cd11d29b73380e2fc0b518f51ebfe992ea9a4d3003309019';
+ const common={workspace_id,workstream_id,operation_id:p.operation_id,operation_type:'mcp_mutation',tool_name:'dev_run_tests',
+  request_fingerprint_sha256:p.fingerprint,reconciliation_key:key,targets:[],parent_operation_id:null,diagnostic:{hostname:'fixture',owner_pid:123}};
+ const started={...common,sequence:68505,event_hash:p.start_hash,stage:'operation_started'};
+ const terminal={...common,sequence:68506,event_hash:p.terminal_hash,stage:'operation_failed',result:{outcome:'ambiguous_effect',reconciliation_required:true}};
+ const projection={workspace_id,workstream_id,operation_type:'pi_execution_projection',stage:'operation_completed'};
+ const action={capability:'verification.focused',step_id:'verify',idempotency_key:key,input:{suite:'mcp_core'}};
+ const claim={...projection,sequence:68504,event_hash:p.claim_hash,execution_projection:{revision:7,projection_hash:'fixture-projection',
+  state:{operation_id:'fixture-operation'},command:{type:'tool_call_started'},intent:{requested_actions:[action]},
+  runtime:{owner:{hostname:'fixture',pid:123},active_call:{mutation:true,step_id:'verify',idempotency_key:key,input_hash:'fixture-input'}}}};
+ const receipt={...projection,sequence:68508,event_hash:p.receipt_hash,execution_projection:{revision:8,previous_projection_hash:'fixture-projection',
+  state:{operation_id:'fixture-operation',status:'DECISION_REQUIRED',completed_steps:[]},runtime:{owner:null,active_call:null},
+  command:{type:'decision_requested',code:'TOOL_REPORTED_FAILURE',receipt:{step_id:'verify',input_hash:'fixture-input',original_response_available:true,
+   evidence:{isError:true,_meta:{operation_id:p.operation_id,reconciliation_key:key},content:[{type:'text',text:p.error}]}}}}};
+ const events=[claim,started,terminal,receipt],input={resolution_kind:SCOPED_TEST_REJECTION_KIND,operation_id:p.operation_id,
+  expected_terminal_hash:p.terminal_hash,request_fingerprint_sha256:p.fingerprint,decision_owner:'GPT',decision_id:'gpt-fixture',reason:'Exact rejected test receipt'};
+ assert.equal(validateScopedTestRejectionResolution(events,input).terminal,terminal);
+ const invalid=[
+  e=>e[0].execution_projection.intent.requested_actions[0].input.suite='mcp_pi_postseal',
+  e=>e.forEach(x=>x.workspace_id='dev_workspace_000000000000000000000000'),
+  e=>e.forEach(x=>x.workstream_id='dev_workstream_20261201-020948_000000000000'),
+  e=>e[0].event_hash=reviewedTest.claim_hash,
+  e=>e[0].execution_projection.runtime.active_call.step_id='focused-test',
+  e=>e[3].event_hash=reviewedTest.receipt_hash,
+  e=>e.pop(),
+  e=>e[0].execution_projection.intent.requested_actions[0].input.suite='all',
+  e=>e[1].event_hash='0'.repeat(64),
+  e=>e[2].result.outcome='intended_effect_observed',
+  e=>e[3].execution_projection.command.receipt.evidence.content[0].text='some other error',
+  e=>e[3].execution_projection.command.receipt.evidence.isError=false,
+  e=>e[3].execution_projection.state.completed_steps.push('verify'),
+  e=>e[3].execution_projection.runtime.owner={pid:123},
+  e=>e.push({parent_operation_id:p.operation_id,stage:'operation_started',operation_type:'test_evidence'}),
+  e=>e.push({...e[2]}),
+ ];
+ for(const mutate of invalid){const copy=structuredClone(events);mutate(copy);assert.throws(()=>validateScopedTestRejectionResolution(copy,input),/UNSAFE_SCOPED_TEST_REJECTION_RESOLUTION/);}
+ for(const change of [{operation_id:'different-operation'},{operation_id:reviewedTest.operation_id},{decision_owner:'Pi'},{force:true},{expected_terminal_hash:'0'.repeat(64)}])
+  assert.throws(()=>validateScopedTestRejectionResolution(events,{...input,...change}),/UNSAFE_SCOPED_TEST_REJECTION_RESOLUTION/);
+});
