@@ -84,3 +84,22 @@ for(const tool of discovery.tools){
  assert.equal(trpgPublicToolDefinition(tool).annotations.readOnlyHint,true);
  assert.deepEqual(JSON.parse((await discovery.callTool(tool.name,{})).content[0].text),{});
 }
+
+const hostReads=['get_round_progress','get_pinned_scenario','list_hosting_resources','get_player_presence',
+ 'list_story_events','list_performances','get_npc_perspective'];
+const hostWrites=['open_round','transition_round','publish_narratives','edit_hosting_world','change_story_event',
+ 'manage_performance','change_npc_perspective'];
+const implementationTools=[
+ ...hostReads.map(name=>tool('trpg.gm.'+name)),
+ ...hostWrites.map(name=>({...tool('trpg.gm.'+name),risk:'high-risk-write',annotations:{readOnlyHint:false}})),
+];
+const candidate=await loadTRPGGMBridge({load:provider(implementationTools),disabled:false});
+assert.deepEqual(candidate.tools.map(tool=>tool.name),implementationTools.map(tool=>tool.name));
+const hostingBoundary=createWorkbenchTransportBoundary({ipc:false});
+assert.equal((await hostingBoundary.authorize({method:'tools/call',params:{name:'trpg.gm.open_round'}})).ok,true);
+assert.equal(hostingBoundary.gmOnly,true);
+assert.equal(hostingBoundary.isToolAllowed('trpg.gm.get_npc_perspective'),true);
+assert.equal(hostingBoundary.isToolAllowed('dev_mcp_reload'),false);
+assert.equal(hostingBoundary.isToolAllowed('trpg.gm.unregistered_test'),false);
+assert.equal((await rejected([...implementationTools,tool('trpg.gm.unregistered_test')])).tools.length,0);
+assert.equal((await rejected([{...implementationTools.at(-1),risk:'read'}])).tools.length,0);
