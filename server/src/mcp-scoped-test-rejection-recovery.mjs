@@ -58,7 +58,29 @@ export const REVIEWED_MP3_SCOPED_TEST_REJECTION=Object.freeze({
   step_id:"verify-postseal",
   error:"Use workspace.powershell_isolated to test under the scoped dispatcher.",
 });
-const reviewedProfiles=Object.freeze([REVIEWED_SCOPED_TEST_REJECTION,REVIEWED_MP3_SCOPED_TEST_REJECTION]);
+export const REVIEWED_TRPG_SCOPED_TEST_REJECTION=Object.freeze({
+  "operation_id": "dev_operation_6d13848648064161809e27b70c605e9c",
+  "start_hash": "795df1a11019b12be39791849a2c619abfeb755a4289793d2fdc4f4d698d086b",
+  "terminal_hash": "949bea1ae15152fdf71b7989629c8b74fa0e1ea479b1377a667b0c4e1ff58928",
+  "claim_hash": "b8c6976c10ca7e225ed1b1369a1f80bf4b68adb37311accb32e8fd1bb48eb23b",
+  "receipt_hash": "f170aa6903f88cd0e33a6ebbc84adf377a62fbc91ff3a542eefac256b628eeb2",
+  "fingerprint": "f4bf12cf0801ac2cce9ccf42e926cb1b76c6e990fc1af664cab4ebd8de0674e4",
+  "runtime_commit": "4ceb18f767e369684806635bcf281b9429ad3c18",
+  "source_blob": "1cb8e87831daae7cec02b89dd0acc810be2ded4d",
+  "source_raw_blob": "1f50f2c2d12a3b7016c3d71a4095d33df60782a4",
+  "source_raw_sha256": "b1131c070d3d691802b64e6275e7060b425378b0e59b2cb897b4c843c1ef348e",
+  "source_lf_sha256": "8230c8edb57330d5ec666428eb8fcb504c65aa2fe2b176b99adc91bcf243179b",
+  "helper_blob": "672cccf081716cc88d0be88930cfb6c307e191f4",
+  "helper_raw_blob": "5299c0895e65312c01903b133f7d7307567495d6",
+  "helper_raw_sha256": "3c87b5fdcdbe9092e1fe2e8182782a6b6a32c1f22ce532486e6d3297109d7745",
+  "helper_lf_sha256": "66be9aa9abb3dc91a35cb50011ee606fdfc4b69754bac0b7fffe0b75966f325c",
+  "step_id": "verify",
+  "suite": "mcp_core",
+  "workspace_id": "dev_workspace_d43f251a989a40c59eaca312",
+  "workstream_id": "dev_workstream_20261201-020948_ec6a56fc9920",
+  "error": "Use workspace.powershell_isolated to test under the scoped dispatcher."
+});
+const reviewedProfiles=Object.freeze([REVIEWED_SCOPED_TEST_REJECTION,REVIEWED_MP3_SCOPED_TEST_REJECTION,REVIEWED_TRPG_SCOPED_TEST_REJECTION]);
 function reviewedProfile(input){
   const p=reviewedProfiles.find(profile=>profile.operation_id===input?.operation_id);
   if(!p)fail();
@@ -78,7 +100,9 @@ export function validateScopedTestRejectionResolution(events,input){
   const c=claim.execution_projection,r=receipt.execution_projection;
   const call=c?.runtime?.active_call,action=c?.intent?.requested_actions?.find(a=>a.step_id===call?.step_id);
   const error=r?.command?.receipt;
-  if(events.filter(e=>e.operation_id===p.operation_id).length!==2
+  if((p.workspace_id!==undefined&&started.workspace_id!==p.workspace_id)
+    ||(p.workstream_id!==undefined&&started.workstream_id!==p.workstream_id)
+    ||events.filter(e=>e.operation_id===p.operation_id).length!==2
     ||[started,terminal].some(e=>e.operation_id!==p.operation_id||e.operation_type!=="mcp_mutation"
       ||e.tool_name!=="dev_run_tests"||e.request_fingerprint_sha256!==p.fingerprint||e.targets?.length!==0
       ||e.parent_operation_id!==null||e.workspace_id!==started.workspace_id||e.workstream_id!==started.workstream_id
@@ -93,7 +117,7 @@ export function validateScopedTestRejectionResolution(events,input){
     ||c?.command?.type!=="tool_call_started"||call?.mutation!==true||call?.step_id!==(p.step_id??"focused-test")
     ||call?.idempotency_key!==started.reconciliation_key||c.runtime.owner?.hostname!==started.diagnostic.hostname
     ||c.runtime.owner?.pid!==started.diagnostic.owner_pid||action?.capability!=="verification.focused"
-    ||action?.idempotency_key!==started.reconciliation_key||action?.input?.suite!=="mcp_pi_postseal"
+    ||action?.idempotency_key!==started.reconciliation_key||action?.input?.suite!==(p.suite??"mcp_pi_postseal")
     ||fingerprintMcpMutationRequest("dev_run_tests",{...action.input,workspace_id:started.workspace_id})!==p.fingerprint
     ||r?.previous_projection_hash!==c?.projection_hash||r?.revision!==c?.revision+1
     ||r?.state?.operation_id!==c?.state?.operation_id||r?.state?.status!=="DECISION_REQUIRED"
@@ -114,13 +138,35 @@ export async function inspectReviewedScopedTestSource(input){
   const p=reviewedProfile(input);
   const releases=path.resolve(path.dirname(fileURLToPath(import.meta.url)),"../../..");
   if(process.platform!=="win32"||path.basename(releases)!=="releases")fail();
-  let current=releases;
-  for(const part of [p.runtime_commit,"server","src","mcp-development-test-tools.mjs"]){
-    current=path.join(current,part);const s=await lstat(current);
-    if(s.isSymbolicLink()||(part.endsWith(".mjs")?(!s.isFile()||s.size>1024*1024):!s.isDirectory()))fail();
+  async function readHistoricalFile(name){
+    let current=releases;
+    for(const part of [p.runtime_commit,"server","src",name]){
+      current=path.join(current,part);const s=await lstat(current);
+      if(s.isSymbolicLink()||(part.endsWith(".mjs")?(!s.isFile()||s.size>1024*1024):!s.isDirectory()))fail();
+    }
+    const bytes=await readFile(current);
+    if(bytes.length>1024*1024)fail();
+    return bytes;
   }
-  const bytes=await readFile(current);
-  const blob=createHash("sha1").update("blob "+bytes.length+"\0").update(bytes).digest("hex");
-  if(blob!==p.source_blob)fail();
+  const gitBlob=bytes=>createHash("sha1").update("blob "+bytes.length+"\0").update(bytes).digest("hex");
+  const digest=bytes=>createHash("sha256").update(bytes).digest("hex");
+  const bytes=await readHistoricalFile("mcp-development-test-tools.mjs");
+  // Preserve the two historical profiles' original byte-exact checks.
+  if(p!==REVIEWED_TRPG_SCOPED_TEST_REJECTION){
+    const blob=gitBlob(bytes);
+    if(blob!==p.source_blob)fail();
+    return {runtime_commit:p.runtime_commit,source_blob:blob};
+  }
+  // Only this explicitly reviewed installation has a CRLF representation.
+  // Both the actual installed bytes and normalized Git bytes must match.
+  function verifyPinnedFile(raw,rawBlob,rawSha,lfBlob,lfSha){
+    if(gitBlob(raw)!==rawBlob||digest(raw)!==rawSha)fail();
+    const normalized=Buffer.from(raw.toString("utf8").replace(/\r\n/gu,"\n"),"utf8");
+    if(gitBlob(normalized)!==lfBlob||digest(normalized)!==lfSha)fail();
+    return lfBlob;
+  }
+  const blob=verifyPinnedFile(bytes,p.source_raw_blob,p.source_raw_sha256,p.source_blob,p.source_lf_sha256);
+  const helper=await readHistoricalFile("mcp-fixed-isolated-verification.mjs");
+  verifyPinnedFile(helper,p.helper_raw_blob,p.helper_raw_sha256,p.helper_blob,p.helper_lf_sha256);
   return {runtime_commit:p.runtime_commit,source_blob:blob};
 }
