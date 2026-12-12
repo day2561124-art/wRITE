@@ -1,10 +1,64 @@
 import {pathToFileURL} from 'node:url';
 import {lstat,realpath} from 'node:fs/promises';
 import path from 'node:path';
-const readNames=new Set(['trpg.gm.get_campaign_context','trpg.gm.list_scenario_versions','trpg.gm.get_round_context','trpg.gm.get_pending_actions','trpg.gm.get_character_context','trpg.gm.get_scenario_context','trpg.gm.get_asset_metadata','trpg.gm.get_scenario_import']);
+// Tool names and risk classes must match the audited TRPG contract.
+const readNames=new Set([
+  'trpg.gm.get_asset_metadata',
+  'trpg.gm.get_campaign_context',
+  'trpg.gm.get_character_context',
+  'trpg.gm.get_character_import',
+  'trpg.gm.get_hosting_asset_preview',
+  'trpg.gm.get_live_character',
+  'trpg.gm.get_npc_perspective',
+  'trpg.gm.get_pending_actions',
+  'trpg.gm.get_pinned_scenario',
+  'trpg.gm.get_player_presence',
+  'trpg.gm.get_publication_delivery',
+  'trpg.gm.get_round_context',
+  'trpg.gm.get_round_compensation',
+  'trpg.gm.get_round_progress',
+  'trpg.gm.get_scenario_context',
+  'trpg.gm.get_scenario_import',
+  'trpg.gm.list_hosting_history',
+  'trpg.gm.list_hosting_media_status',
+  'trpg.gm.list_hosting_resources',
+  'trpg.gm.list_performances',
+  'trpg.gm.list_player_prompts',
+  'trpg.gm.list_rolls',
+  'trpg.gm.list_scenario_versions',
+  'trpg.gm.list_story_events',
+]);
 const attachmentName='trpg.gm.stage_scenario_attachment';
+const characterAttachmentName='trpg.gm.stage_character_attachment';
+const hostingAttachmentName='trpg.gm.stage_hosting_asset';
 const previewName='trpg.gm.preview_scenario_publish',publishName='trpg.gm.publish_scenario';
-const writeNames=new Set([attachmentName,previewName,publishName,'trpg.gm.claim_round','trpg.gm.commit_round_result']);
+const writeNames=new Set([
+  'trpg.gm.advance_world_time',
+  'trpg.gm.change_npc_perspective',
+  'trpg.gm.change_story_event',
+  'trpg.gm.claim_round',
+  'trpg.gm.commit_round_result',
+  'trpg.gm.compensate_round_result',
+  'trpg.gm.create_player_invitation',
+  'trpg.gm.correct_narrative',
+  'trpg.gm.edit_hosting_world',
+  'trpg.gm.edit_media_rules',
+  'trpg.gm.manage_character_import',
+  'trpg.gm.manage_performance',
+  'trpg.gm.manage_player_prompt',
+  'trpg.gm.open_round',
+  'trpg.gm.pin_scenario_version',
+  'trpg.gm.publish_narratives',
+  'trpg.gm.roll_dice',
+  'trpg.gm.transition_campaign',
+  'trpg.gm.transition_round',
+  'trpg.gm.trigger_hosting_media',
+  attachmentName,
+  hostingAttachmentName,
+  characterAttachmentName,
+  previewName,
+  publishName,
+]);
 const error=code=>({isError:true,content:[{type:'text',text:JSON.stringify({error:{code,retryable:false}})}]});
 const empty=()=>Object.freeze({tools:Object.freeze([]),instruction:'',callTool:async()=>error('TOOL_NOT_AUTHORIZED')});
 // The operator configures the protected dependency at startup. Tool input never
@@ -55,7 +109,7 @@ export async function loadTRPGGMBridge({load=loadModule,disabled=process.argv.in
 export function trpgPublicToolDefinition(tool){
  return {name:tool.name,description:'['+tool.risk+'] '+tool.description,inputSchema:tool.inputSchema,annotations:tool.annotations,
   _meta:{'trpg/execution_domain':'TRPG_GM_CONFIDENTIAL','trpg/authority':'TRPG campaign credential; never Writer/Canon or engineering authority',
-   ...(tool.name===attachmentName?{'openai/fileParams':['file'],'trpg/idempotency':'The qualified attachment SHA-256 identifies the draft request; never publish through this tool.'}:tool.name===previewName?{'trpg/approval':'Preview only. Review the returned plan without changing the live world.'}:tool.name===publishName?{'trpg/approval':'Use the exact preview receipt and revision after explicit campaign publication authorization. On uncertainty, check status or retry the same receipt.'}:writeNames.has(tool.name)?{'trpg/idempotency':'Preserve GMResolution idempotency_key on retries; audit and transactions belong to TRPG, not Writer development journal.'}:{})}};
+   ...(tool.name===characterAttachmentName?{'openai/fileParams':['file'],'trpg/idempotency':'Keep the selected attachment ID and operation key on retry. New spreadsheets are private GM review jobs.'}:tool.name===hostingAttachmentName?{'openai/fileParams':['file'],'trpg/idempotency':'Keep the selected attachment ID and operation key on retry. New assets are GM-only until explicitly granted.'}:tool.name===attachmentName?{'openai/fileParams':['file'],'trpg/idempotency':'The qualified attachment SHA-256 identifies the draft request; never publish through this tool.'}:tool.name===previewName?{'trpg/approval':'Preview only. Review the returned plan without changing the live world.'}:tool.name===publishName?{'trpg/approval':'Use the exact preview receipt and revision after explicit campaign publication authorization. On uncertainty, check status or retry the same receipt.'}:writeNames.has(tool.name)?{'trpg/idempotency':'Preserve GMResolution idempotency_key on retries; audit and transactions belong to TRPG, not Writer development journal.'}:{})}};
 }
 
 export function trpgGatewayFailureCode(result) {
