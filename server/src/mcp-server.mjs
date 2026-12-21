@@ -13,7 +13,6 @@ const parentPiInspection = process.argv.includes('--pi-parent-inspection')
   : null;
 import { preserveWorkstreamPrewriteFailure } from "./mcp-workstream-prewrite-failure.mjs";
 import { markPowerShellPreDispatchFailure, preservePowerShellPreDispatchFailure } from "./mcp-powershell-predispatch-failure.mjs";
-import { preserveScopedTestPreDispatchFailure } from "./mcp-scoped-test-rejection-recovery.mjs";
 import { chatgpt_bridge_save_settlement_report } from "./mcp-direct-pasted-chapter-settlement-wrapper.mjs";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -175,6 +174,7 @@ import {
   DEV_TEST_SUITES,
   dev_run_tests,
 } from "./mcp-development-test-tools.mjs";
+import { createPiProjectMcpIngress } from "./pi-project-execution-binding.mjs";
 import { createPiProductionRouteStore } from "./pi-production-execution-route.mjs";
 import { createPiProductionExecutionController, guardPiDirectExecution } from "./pi-production-execution-controller.mjs";
 import { adaptPiEngineeringIngress } from "./pi-engineering-ingress.mjs";
@@ -1239,7 +1239,6 @@ async function auditedToolCall(tool, args, actor, authentication) {
     preserveWorkstreamPrewriteFailure(error, result);
     preserveJournalIsolationFailure(error, result);
     preservePowerShellPreDispatchFailure(error, result);
-    preserveScopedTestPreDispatchFailure(error, result);
   }
 
   const after = await traceSpan('audit.snapshot_after',()=>auditSnapshotMap());
@@ -2165,6 +2164,7 @@ const toolDefinitions = [
     inputSchema: baseSchema({ intent_json: { type: "string", minLength: 1, maxLength: 524288 } }, ["intent_json"]),
     handler: async (args, authentication) => {
       let intent; try { intent = JSON.parse(args.intent_json); } catch { throw new Error("INVALID_EXECUTION_INTENT_JSON"); }
+      if (projectPiIngress.handles(intent)) throw new Error("PROJECT_AUDITED_INGRESS_REQUIRED");
       if (intent?.request_kind === "reconcile_only") {
         const {request_kind,...request}=intent;
         return jsonContent(await piProductionController.reconcileOnly(request));
@@ -2185,6 +2185,14 @@ const toolDefinitions = [
     risk: "read",
     annotations: { readOnlyHint: true },
     inputSchema: baseSchema({
+      context: baseSchema({
+        project_id:{type:"string",pattern:"^nexa_project_[a-f0-9]{32}$",maxLength:45},
+        repository_id:{type:"string",pattern:"^nexa_repository_[a-f0-9]{32}$",maxLength:48},
+        project_revision:{type:"integer",minimum:1,maximum:Number.MAX_SAFE_INTEGER},
+        workspace_revision:{type:"integer",minimum:1,maximum:Number.MAX_SAFE_INTEGER},
+        workspace_id:{type:"string",pattern:"^dev_workspace_[a-f0-9]{24}$",maxLength:64},
+        workstream_id:{type:"string",pattern:DEV_WORKSTREAM_ID_PATTERN_SOURCE,maxLength:64},
+      },["project_id","repository_id","workspace_id","workstream_id","workspace_revision","project_revision"]),
       bootstrap: { type: "boolean", const: true },
       intent_id: { type: "string", minLength: 1, maxLength: 128 },
       operation_id: { type: "string", pattern: "^pi_operation_[a-f0-9]{32}$", maxLength: 64 },
@@ -2193,7 +2201,9 @@ const toolDefinitions = [
       history_limit: { type: "integer", minimum: 1, maximum: 25 },
       before_sequence: { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER },
     }),
-    handler: async args => {
+    handler: async (args, authentication) => {
+      if (Object.hasOwn(args,"context") || projectPiIngress.handles(args))
+        return jsonContent(await projectPiIngress.inspect(args, authentication));
       if (Object.keys(args).length === 0) {
         const route = await (parentPiInspection?.inspect('route') ?? piProductionController.status());
         return jsonContent({ route, default_path: route.revision > 0 ? "GPT -> Pi -> MCP" : "GPT -> MCP", legacy_migration: false, decision_owner: "GPT", execution_owner: "Pi", tool_owner: "MCP" });
@@ -5937,6 +5947,8 @@ const piCapabilityMetadata=createPiRuntimeCapabilityMetadata({tools:toolDefiniti
   const definition=CAPABILITY_DEFINITIONS.find(c=>c.capability===name);
   return piRuntimeCapabilityAvailability({capability:name,toolAllowed:!!definition&&isToolAllowed(definition.tool),scopedDispatcher:usesScopedAdminDispatcherRoot()});
 }});
+// Fail closed until protected project hosts are provisioned and activated independently.
+const projectPiIngress = (await import("./nexa-project-host.mjs")).takeNexaProjectHostForStartup() ?? createPiProjectMcpIngress();
 const piProductionRoute = createPiProductionRouteStore();
 async function auditPiFallback(record) {
   const { beginDevJournalOperation, completeDevJournalOperation } = await import("./mcp-development-journal-tools.mjs");
@@ -6077,6 +6089,26 @@ async function callToolDirect(params, authentication) {
     ? params._meta.actor
     : "mcp-client";
 
+  // Select scoped Pi before any legacy runtime initialization or audit IO.
+  // The project controller publishes its own authenticated operation in the
+  // physical project Journal before dispatch. No configured host means denial.
+  if(name==="dev_pi_execute_intent"){
+    const effective=prepareToolArguments(tool,args);
+    let intent;
+    try{intent=JSON.parse(effective.intent_json);}catch{throw new Error("INVALID_EXECUTION_INTENT_JSON");}
+    if(projectPiIngress.handles(intent)){
+      if(params._meta?.reconciliation_key!==undefined)throw new Error("PI_INTENT_OWNS_IDEMPOTENCY");
+      const guard=confirmationGuardError(tool,effective);
+      if(guard)throw new Error(guard);
+      await assertPiManagedMcpCall();
+      const record=await projectPiIngress.execute(intent,authentication);
+      if(!record?.journal_receipt?.event_id||!record.journal_receipt.event_hash
+        ||record.intent?.standing_authorization?.principal!==authentication?.principal)
+        throw new Error("PROJECT_AUDIT_RECEIPT_REQUIRED");
+      return jsonContent(record);
+    }
+  }
+
   if (tool.risk !== "read") {
     await Promise.all(requiredRuntimeComponents(name).map(runtimeComponents.ensure));
     const mutationArgs = args;
@@ -6124,7 +6156,8 @@ async function callToolDirect(params, authentication) {
   try {
     const effectiveArgs = prepareToolArguments(tool, args);
     await assertPiManagedMcpCall();
-    return await traceSpan("capability.execution",()=>tool.handler(effectiveArgs));
+    return await traceSpan("capability.execution",()=>tool.handler(effectiveArgs,
+      name === "dev_pi_execution_status" ? authentication : undefined));
   } catch (error) {
     return {
       isError: true,
@@ -6260,6 +6293,10 @@ function dispatchLaneFor(message) {
   if (name === "powershell_run" || name === "powershell_admin_run") return name;
   const tool = toolRegistry.get(name);
   if (!tool) return "invalid_tool";
+  if(name==="dev_pi_execute_intent"){
+    const scoped=projectPiIngress.laneFor(message.params?.arguments?.intent_json);
+    if(scoped)return scoped;
+  }
   if (tool.risk === "read" && tool.annotations?.readOnlyHint === true) return `read:${name}`;
   const component = requiredRuntimeComponents(name).at(-1);
   if (component) return `component:${component}`;
@@ -6273,7 +6310,9 @@ function enqueueMessage(message, framing) {
   const lane = dispatchLanes.get(laneId) ?? { pending: Promise.resolve(), count: 0 };
   const globalOverload = pendingDispatchMessages >= maxPendingDispatchMessages;
   const toolOverload = laneId !== "protocol" && lane.count >= maxPendingPerDispatchLane;
-  if (globalOverload || toolOverload) {
+  const projectOverload = laneId.startsWith("scoped-pi:") && !dispatchLanes.has(laneId)
+    && [...dispatchLanes.keys()].filter(id=>id.startsWith("scoped-pi:")).length>=8;
+  if (globalOverload || toolOverload || projectOverload) {
     if (isObject(message) && Object.hasOwn(message, "id")) {
       writeMessage(
         makeError(message.id ?? null, -32000, globalOverload ? dispatchQueueOverloadMessage

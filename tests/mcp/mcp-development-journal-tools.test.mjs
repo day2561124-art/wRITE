@@ -76,7 +76,7 @@ async function tempFixture(label) {
 }
 
 async function clean(fixture) {
-  await rm(fixture.root, { recursive: true, force: true });
+  await rm(fixture.root, { recursive: true, force: true, maxRetries: 4, retryDelay: 100 });
 }
 
 async function git(cwd, args) {

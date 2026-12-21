@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { access, lstat, mkdir, readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
-import { commitFileTransaction } from "./file-transactions.mjs";
+import { commitFileTransaction, createProjectWorkstreamTransactions } from "./file-transactions.mjs";
 import { markWorkstreamStaleBeforeWrite } from "./mcp-workstream-prewrite-failure.mjs";
 import { controlledProcessEnvironment } from "./process-control.mjs";
 import { findWindowsPathLockOwners } from "./mcp-windows-lock-owner-diagnostics.mjs";
@@ -256,7 +256,7 @@ function createEmptyRegistry() {
   };
 }
 
-function validateWorkspaceRecord(workspace, workstreamId) {
+function validateWorkspaceRecord(workspace, workstreamId, scopedMapping) {
   if (workspace === undefined || workspace === null) return null;
   const allowed = new Set([
     "workspace_id", "workstream_id", "workspace_type", "state", "repository_root",
@@ -271,7 +271,8 @@ function validateWorkspaceRecord(workspace, workstreamId) {
   assertEnum(workspace.workspace_type, "workspace_type", workspaceTypeSet);
   assertEnum(workspace.state, "workspace state", workspaceStateSet);
   if (workspace.repository_root !== ".") throw new Error("workspace repository_root must use the server-owned canonical repository identity.");
-  if (workspace.worktree_relative_path !== `../.writer-workbench-worktrees/${workspace.workspace_id}`) {
+  const expectedRelativePath = scopedMapping ? scopedMapping(workspace.workspace_id) : `../.writer-workbench-worktrees/${workspace.workspace_id}`;
+  if (workspace.worktree_relative_path !== expectedRelativePath) {
     throw new Error("workspace worktree_relative_path does not match the server-owned workspace ID mapping.");
   }
   if (workspace.branch_name !== workspaceBranchForId(workspace.workspace_id)) {
@@ -290,7 +291,7 @@ function validateWorkspaceRecord(workspace, workstreamId) {
   return workspace;
 }
 
-function validateRecord(record) {
+function validateRecord(record, scopedMapping) {
   assertObject(record, "workstream record", allowedRecordFields);
   assertWorkstreamId(record.workstream_id);
   if (record.schema_version !== DEV_WORKSTREAM_SCHEMA_VERSION) {
@@ -315,17 +316,18 @@ function validateRecord(record) {
   normalizeIdList(record.depends_on, "depends_on");
   normalizeDeclaredScope(record.declared_scope);
   if (record.mode === "shared") {
+    if (scopedMapping) throw new Error("PROJECT_SHARED_WORKSPACE_DENIED");
     if (record.workspace_id !== DEV_WORKSTREAM_WORKSPACE_ID) throw new Error("shared workspace_id is invalid.");
     if (record.workspace !== undefined && record.workspace !== null) throw new Error("shared workstream cannot persist an isolated workspace record.");
   } else {
-    validateWorkspaceRecord(record.workspace, record.workstream_id);
+    validateWorkspaceRecord(record.workspace, record.workstream_id, scopedMapping);
     if (!record.workspace || record.workspace_id !== record.workspace.workspace_id) throw new Error("isolated workspace_id mapping mismatch.");
   }
   normalizeMetadata(record.metadata);
   return record;
 }
 
-function validateRegistry(registry, { requireChecksum = true } = {}) {
+function validateRegistry(registry, { requireChecksum = true, scopedMapping } = {}) {
   assertObject(registry, "workstream registry", allowedRegistryFields);
   if (registry.schema_version !== DEV_WORKSTREAM_SCHEMA_VERSION) {
     throw new Error(`Unsupported registry schema_version: ${registry.schema_version}.`);
@@ -338,11 +340,15 @@ function validateRegistry(registry, { requireChecksum = true } = {}) {
   if (registry.workstreams.length > DEV_WORKSTREAM_MAX_RECORDS) {
     throw new Error(`registry exceeds the ${DEV_WORKSTREAM_MAX_RECORDS}-workstream limit.`);
   }
-  const seen = new Set();
+  const seen = new Set(), workspaces = new Set();
   for (const record of registry.workstreams) {
-    validateRecord(record);
+    validateRecord(record, scopedMapping);
     if (seen.has(record.workstream_id)) throw new Error(`Duplicate workstream ID: ${record.workstream_id}.`);
     seen.add(record.workstream_id);
+    if (scopedMapping) {
+      if (workspaces.has(record.workspace_id)) throw new Error("DUPLICATE_PROJECT_WORKSPACE_ID");
+      workspaces.add(record.workspace_id);
+    }
   }
   if (registry.revision === 0 && registry.workstreams.length === 0) {
     if (requireChecksum && registry.checksum_sha256 !== null) {
@@ -359,21 +365,415 @@ function validateRegistry(registry, { requireChecksum = true } = {}) {
   return registry;
 }
 
-function encodeRegistry(registry) {
-  const next = { ...registry, checksum_sha256: registryChecksum(registry) };
-  validateRegistry(next);
+function encodeRegistry(registry, scopedMapping) {
+  // The initial scoped store uses the same null checksum that its decoder
+  // requires for revision zero. Leave legacy serialization unchanged.
+  const initial=scopedMapping&&registry.revision===0&&Array.isArray(registry.workstreams)&&!registry.workstreams.length;
+  const next = { ...registry, checksum_sha256: initial?null:registryChecksum(registry) };
+  validateRegistry(next, {scopedMapping});
   return `${JSON.stringify(next, null, 2)}\n`;
 }
 
-export {parseRegistryBuffer as decodeWorkstreamRegistryBytes};
-function parseRegistryBuffer(content) {
+// Historical readers keep the exact existing path and checksum rules.
+export function decodeWorkstreamRegistryBytes(content) { return parseRegistryBuffer(content); }
+function parseRegistryBuffer(content, scopedMapping) {
   let parsed;
   try {
     parsed = JSON.parse(content.toString("utf8"));
   } catch (error) {
     throw new Error(`workstream registry is malformed JSON: ${error.message}`);
   }
-  return validateRegistry(parsed);
+  return validateRegistry(parsed, {scopedMapping});
+}
+
+// Host-only codec for the project service factory's immutable binding/layout.
+// No filesystem effects, migration, fallback to shared state, or caller paths.
+// The same schema and checksum are retained; only the derived mapping changes.
+export function createProjectWorkstreamRegistryCodec({binding,layout}={}) {
+  const fail=()=>{throw Object.assign(new Error("PROJECT_WORKSTREAM_CODEC_SCOPE_REQUIRED"),{code:"PROJECT_WORKSTREAM_CODEC_SCOPE_REQUIRED"});};
+  const absolute=v=>typeof v==="string"&&path.isAbsolute(v)&&path.resolve(v)===v&&path.parse(v).root!==v;
+  const canonical=v=>process.platform==="win32"?v.toLowerCase():v;
+  const same=(a,b)=>canonical(a)===canonical(b);
+  const inside=(a,b)=>{
+    const rel=path.relative(canonical(a),canonical(b));
+    return rel===""||(!path.isAbsolute(rel)&&rel!==".."&&!rel.startsWith(".."+path.sep));
+  };
+  const overlap=(a,b)=>inside(a,b)||inside(b,a);
+  const project=binding?.project_id,repo=binding?.repository_root,state=layout?.state_root,trees=layout?.worktree_root;
+  if(!/^nexa_project_[a-f0-9]{32}$/u.test(project??"")
+    ||!/^nexa_repository_[a-f0-9]{32}$/u.test(binding?.repository_id??"")
+    ||!Number.isSafeInteger(binding?.project_revision)||binding.project_revision<1
+    ||![repo,state,trees,layout?.workstream_registry].every(absolute)
+    ||path.basename(state)!==project||path.basename(trees)!==project
+    ||!same(layout.workstream_registry,path.join(state,"workstreams.json"))
+    ||overlap(repo,state)||overlap(repo,trees)||overlap(state,trees)
+    ||path.isAbsolute(path.relative(repo,trees))) fail();
+  const scopedMapping=workspaceId=>{
+    if(!workspaceIdPattern.test(workspaceId??"")) fail();
+    return path.relative(repo,path.join(trees,workspaceId)).replaceAll(path.sep,"/");
+  };
+  return Object.freeze({
+    workspaceRelativePath:scopedMapping,
+    decode(content){return parseRegistryBuffer(content,scopedMapping);},
+    encode(registry){return encodeRegistry(registry,scopedMapping);}
+  });
+}
+
+// Host-only durable lifecycle adapter. Ownership selection and lifecycle
+// fencing remain with the registry host; no caller-controlled paths or
+// legacy singleton writes. Both revisions are published in one file.
+export function createProjectWorkstreamLifecycleStore({graph,clock=()=>new Date()}={}) {
+  const codec=createProjectWorkstreamRegistryCodec({binding:graph,layout:graph?.layout});
+  if(typeof clock!=="function") throw new Error("PROJECT_WORKSTREAM_LIFECYCLE_CONFIGURATION_REQUIRED");
+  const tx=createProjectWorkstreamTransactions({graph});
+  const project=tx.project_id,repository=tx.repository_id,revision=tx.project_revision;
+  const fields=["project_id","repository_id","project_revision","workspace_revision","workspace_id","workstream_id"];
+  const exact=(o,names)=>o!==null&&typeof o==="object"&&!Array.isArray(o)
+    &&Object.keys(o).sort().join(",")===[...names].sort().join(",");
+  const fail=code=>{throw Object.assign(new Error(code),{code});};
+  const positive=n=>Number.isSafeInteger(n)&&n>0;
+  function context(c) {
+    if(!exact(c,fields)||c.project_id!==project||c.repository_id!==repository||c.project_revision!==revision
+      ||!positive(c.workspace_revision)||!workspaceIdPattern.test(c.workspace_id??"")
+      ||!workstreamIdPattern.test(c.workstream_id??"")) fail("PROJECT_WORKSTREAM_LIFECYCLE_SCOPE_REQUIRED");
+    return Object.freeze({...c});
+  }
+  function locate(registry,c) {
+    const record=registry.workstreams.find(r=>r.workstream_id===c.workstream_id);
+    if(!record||record.mode!=="isolated"||record.workspace_id!==c.workspace_id
+      ||record.workspace?.workspace_id!==c.workspace_id||record.workspace.workstream_id!==c.workstream_id
+      ||record.workspace.revision!==c.workspace_revision) fail("STALE_PROJECT_LIFECYCLE_BINDING");
+    return record;
+  }
+  function observation(record,c) {
+    return Object.freeze({context:c,workstream_revision:record.revision,
+      workstream_state:record.state,lifecycle_state:record.workspace.state});
+  }
+  async function readLifecycle(source) {
+    const c=context(source);
+    return observation(locate(codec.decode(await tx.readRegistryBytes()),c),c);
+  }
+  const rules=Object.freeze({pause:{from:["active"],to:"paused"},resume:{from:["paused"],to:"active"},
+    complete:{from:["active","paused","blocked"],to:"completed"},
+    abandon:{from:["active","paused","blocked"],to:"abandoned"}});
+  async function applyLifecycle(source,beforeEffect) {
+    const p=structuredClone(source);
+    if(!exact(p,["request","next_state","next_context","next_workstream_revision"])
+      ||!exact(p.request,["principal","context","workstream_revision","operation"])
+      ||typeof beforeEffect!=="function"||typeof p.request.principal!=="string"||!p.request.principal.trim()
+      ||typeof p.request.operation!=="string"||!Object.hasOwn(rules,p.request.operation))
+      fail("PROJECT_WORKSTREAM_LIFECYCLE_SCOPE_REQUIRED");
+    const c=context(p.request.context),next=context(p.next_context),r=p.request.workstream_revision,
+      rule=rules[p.request.operation];
+    if(!positive(r)||r>=Number.MAX_SAFE_INTEGER||c.workspace_revision>=Number.MAX_SAFE_INTEGER
+      ||p.next_workstream_revision!==r+1||next.workspace_revision!==c.workspace_revision+1
+      ||!fields.filter(k=>k!=="workspace_revision").every(k=>next[k]===c[k])
+      ||p.next_state!==rule.to) fail("PROJECT_WORKSTREAM_LIFECYCLE_PUBLICATION_INVALID");
+    let result;
+    const manifest=await tx.publish({beforeEffect,transform(bytes){
+      const registry=codec.decode(bytes),record=locate(registry,c);
+      if(record.revision!==r) fail("STALE_PROJECT_LIFECYCLE_BINDING");
+      if(record.workspace.state!=="active"||!rule.from.includes(record.state))
+        fail("INVALID_PROJECT_LIFECYCLE_TRANSITION");
+      if(registry.revision>=Number.MAX_SAFE_INTEGER) fail("PROJECT_WORKSTREAM_REGISTRY_REVISION_EXHAUSTED");
+      const now=clock().toISOString();
+      record.state=rule.to;record.revision=r+1;record.updated_at=now;record.last_activity_at=now;
+      record.workspace.revision=next.workspace_revision;record.workspace.updated_at=now;
+      registry.revision+=1;registry.updated_at=now;
+      result=observation(record,next);
+      return Buffer.from(codec.encode(registry),"utf8");
+    }});
+    return Object.freeze({...result,transaction_id:manifest.transaction_id});
+  }
+  return Object.freeze({project_id:project,repository_id:repository,project_revision:revision,readLifecycle,applyLifecycle});
+}
+
+// Trusted host reader for the entire ownership inventory, independent of the
+// active-only service factory. Never create absent registries or reinterpret
+// historical records as new project state. The legacy path is explicitly
+// bound by host configuration and cannot be supplied by a routing request.
+export function createProjectOwnershipSnapshotReader({stateRoot,worktreeRoot,legacyBinding}={}) {
+  const fail=code=>{throw Object.assign(new Error(code),{code});};
+  const absolute=p=>typeof p==="string"&&path.isAbsolute(p)&&path.resolve(p)===p&&path.parse(p).root!==p;
+  const canonical=p=>process.platform==="win32"?p.toLowerCase():p;
+  const same=(a,b)=>canonical(a)===canonical(b);
+  const inside=(a,b)=>{
+    const rel=path.relative(canonical(a),canonical(b));
+    return rel===""||(!path.isAbsolute(rel)&&rel!==".."&&!rel.startsWith(".."+path.sep));
+  };
+  const overlap=(a,b)=>inside(a,b)||inside(b,a);
+  if(!absolute(stateRoot)||!absolute(worktreeRoot)||overlap(stateRoot,worktreeRoot))
+    fail("WORKSPACE_OWNERSHIP_HOST_REQUIRED");
+  const legacy=legacyBinding===undefined?null:Object.freeze({...legacyBinding});
+  if(legacy&&(!/^nexa_repository_[a-f0-9]{32}$/u.test(legacy.repository_id??"")
+    ||!absolute(legacy.repository_root)||!absolute(legacy.registry_path)
+    ||path.basename(legacy.registry_path)!=="workstream_registry.json"
+    ||path.basename(path.dirname(legacy.registry_path))!=="development_runtime"
+    ||overlap(stateRoot,legacy.repository_root)||overlap(worktreeRoot,legacy.repository_root)
+    ||inside(stateRoot,legacy.registry_path)||inside(worktreeRoot,legacy.registry_path)))
+    fail("LEGACY_OWNERSHIP_BINDING_REQUIRED");
+  async function safeDirectory(p) {
+    const {realpath}=await import("node:fs/promises");
+    const s=await lstat(p);
+    if(!s.isDirectory()||s.isSymbolicLink()||!same(await realpath(p),p))fail("WORKSPACE_OWNERSHIP_PATH_UNSAFE");
+  }
+  async function readLegacyBytes(file) {
+    const {realpath}=await import("node:fs/promises");
+    async function inspect() {
+      await safeDirectory(path.dirname(file));
+      const s=await lstat(file,{bigint:true});
+      if(!s.isFile()||s.isSymbolicLink()||s.nlink!==1n||s.ino===0n||s.size>4194304n
+        ||!same(await realpath(file),file))fail("WORKSPACE_OWNERSHIP_PATH_UNSAFE");
+      return s;
+    }
+    const before=await inspect(),bytes=await readFile(file),after=await inspect();
+    if(bytes.length>4194304||BigInt(bytes.length)!==before.size
+      ||["dev","ino","size","mtimeNs","ctimeNs"].some(k=>before[k]!==after[k]))
+      fail("STALE_WORKSPACE_OWNERSHIP_OBSERVATION");
+    return bytes;
+  }
+  async function readProjectOwnership(project,id) {
+    if(!project||typeof project!=="object"||!workspaceIdPattern.test(typeof id==="string"?id:"")
+      ||! /^(?:writer_workbench|nexa_project_[a-f0-9]{32})$/u.test(project.project_id??"")
+      ||! /^nexa_repository_[a-f0-9]{32}$/u.test(project.repository_id??"")
+      ||!Number.isSafeInteger(project.revision)||project.revision<1
+      ||!["registered","active","retired"].includes(project.state)||project.state_namespace!==project.project_id
+      ||!absolute(project.root)||overlap(stateRoot,project.root)||overlap(worktreeRoot,project.root))
+      fail("WORKSPACE_OWNERSHIP_SOURCE_UNVERIFIED");
+    const binding=Object.freeze({project_id:project.project_id,repository_id:project.repository_id,
+      project_revision:project.revision,repository_root:project.root});
+    let bytes,registry,trees;
+    if(project.project_id==="writer_workbench") {
+      if(!legacy||legacy.repository_id!==binding.repository_id||!same(legacy.repository_root,binding.repository_root))
+        fail("LEGACY_OWNERSHIP_BINDING_REQUIRED");
+      trees=path.join(path.dirname(binding.repository_root),".writer-workbench-worktrees");
+      if(overlap(trees,stateRoot)||overlap(trees,worktreeRoot))fail("LEGACY_OWNERSHIP_BINDING_REQUIRED");
+      bytes=await readLegacyBytes(legacy.registry_path);
+      registry=decodeWorkstreamRegistryBytes(bytes);
+    } else {
+      await safeDirectory(stateRoot);await safeDirectory(worktreeRoot);
+      const state=path.join(stateRoot,binding.project_id);
+      trees=path.join(worktreeRoot,binding.project_id);
+      const layout=Object.freeze({state_root:state,worktree_root:trees,
+        workstream_registry:path.join(state,"workstreams.json"),transaction_root:path.join(state,"transactions")});
+      const graph=Object.freeze({...binding,layout});
+      const codec=createProjectWorkstreamRegistryCodec({binding,layout});
+      bytes=await createProjectWorkstreamTransactions({graph}).readRegistryBytes();
+      registry=codec.decode(bytes);
+    }
+    const seen=new Set();let owner=null;
+    for(const r of registry.workstreams) {
+      if(r.mode!=="isolated")continue;
+      if(!r.workspace||seen.has(r.workspace_id))fail("DUPLICATE_PROJECT_WORKSPACE_ID");
+      seen.add(r.workspace_id);
+      if(r.workspace_id===id)owner=Object.freeze({project_id:binding.project_id,repository_id:binding.repository_id,
+        workspace_id:id,workstream_id:r.workstream_id,revision:r.workspace.revision,root:path.join(trees,id)});
+    }
+    return Object.freeze({project_id:binding.project_id,repository_id:binding.repository_id,project_revision:binding.project_revision,
+      registry_sha256:createHash("sha256").update(bytes).digest("hex"),owner});
+  }
+  return Object.freeze({readProjectOwnership});
+}
+
+// Host-only nonlegacy allocation publisher. The registry host must hold
+// global and project allocation fences. All Git effects are run by an
+// explicitly reviewed host runner; no default executable or request paths.
+// An uncertain Git effect is left for reconciliation, never blindly removed.
+export function createProjectWorkspaceAllocationPublisher({stateRoot,worktreeRoot,gitRunner,clock=()=>new Date()}={}) {
+  const fail=code=>{throw Object.assign(new Error(code),{code});};
+  const absolute=p=>typeof p==="string"&&path.isAbsolute(p)&&path.resolve(p)===p&&path.parse(p).root!==p;
+  const canonical=p=>process.platform==="win32"?p.toLowerCase():p;
+  const same=(a,b)=>absolute(a)&&absolute(b)&&canonical(a)===canonical(b);
+  const inside=(a,b)=>{
+    const rel=path.relative(canonical(a),canonical(b));
+    return rel!==""&&!path.isAbsolute(rel)&&rel!==".."&&!rel.startsWith(".."+path.sep);
+  };
+  if(!absolute(stateRoot)||!absolute(worktreeRoot)||same(stateRoot,worktreeRoot)
+    ||inside(stateRoot,worktreeRoot)||inside(worktreeRoot,stateRoot)
+    ||typeof gitRunner!=="function"||typeof clock!=="function")fail("PROJECT_ALLOCATION_PUBLISHER_REQUIRED");
+  async function safeDirectory(p) {
+    const {realpath}=await import("node:fs/promises");
+    const s=await lstat(p);
+    if(!s.isDirectory()||s.isSymbolicLink()||!same(await realpath(p),p))fail("PROJECT_WORKSPACE_PATH_UNSAFE");
+  }
+  async function absent(p) {
+    try {await lstat(p);} catch(e){if(e.code==="ENOENT")return;throw e;}
+    fail("PROJECT_WORKSPACE_PATH_ALREADY_EXISTS");
+  }
+  async function publishWorkspace(q,beforeEffect,assertAdmittedFence,project) {
+    if(!q||!project||project.state!=="active"||project.state_namespace!==project.project_id
+      ||project.project_id!==q.project_id||project.repository_id!==q.repository_id||project.revision!==q.project_revision
+      ||!/^nexa_project_[a-f0-9]{32}$/u.test(q.project_id??"")
+      ||!workspaceIdPattern.test(q.workspace_id??"")||!workstreamIdPattern.test(q.workstream_id??"")
+      ||!absolute(project.root)||typeof beforeEffect!=="function"||typeof assertAdmittedFence!=="function")
+      fail("PROJECT_ALLOCATION_PUBLISHER_SCOPE_REQUIRED");
+    const repo=project.root,id=q.workspace_id,workstreamId=q.workstream_id;
+    const state=path.join(stateRoot,q.project_id),trees=path.join(worktreeRoot,q.project_id);
+    const root=path.join(trees,id),common=path.join(repo,".git"),branch=workspaceBranchForId(id);
+    const binding=Object.freeze({project_id:q.project_id,repository_id:q.repository_id,project_revision:q.project_revision,repository_root:repo});
+    const layout=Object.freeze({state_root:state,worktree_root:trees,
+      workstream_registry:path.join(state,"workstreams.json"),transaction_root:path.join(state,"transactions")});
+    const graph=Object.freeze({...binding,layout});
+    const codec=createProjectWorkstreamRegistryCodec({binding,layout}),tx=createProjectWorkstreamTransactions({graph});
+    async function git(args,cwd) {
+      const v=await gitRunner(Object.freeze(args),Object.freeze({cwd}));
+      if(typeof v?.stdout!=="string"||Buffer.byteLength(v.stdout,"utf8")>262144||v.exit_code!==0
+        ||v.execution_ok===false||v.signal!=null||v.timed_out||v.truncated||v.stdout_truncated||v.stderr_truncated)
+        fail("PROJECT_WORKSPACE_GIT_OBSERVATION_INVALID");
+      return v.stdout;
+    }
+    async function preparePaths() {
+      await safeDirectory(stateRoot);await safeDirectory(worktreeRoot);
+      await safeDirectory(repo);await safeDirectory(common);await safeDirectory(state);await safeDirectory(trees);
+      await absent(root);
+    }
+    async function guard(fn) {if(await fn()!==true)fail("PROJECT_ALLOCATION_FENCE_LOST");}
+    await preparePaths();
+    return tx.publish({
+      async transform(bytes) {
+        const registry=codec.decode(bytes);
+        if(registry.workstreams.length>=DEV_WORKSTREAM_MAX_RECORDS||registry.revision>=Number.MAX_SAFE_INTEGER)
+          fail("PROJECT_WORKSTREAM_REGISTRY_LIMIT");
+        if(registry.workstreams.some(r=>r.workspace_id===id||r.workstream_id===workstreamId))
+          fail("PROJECT_WORKSPACE_ID_ALREADY_ALLOCATED");
+        await preparePaths();
+        if(!same(path.resolve((await git(["rev-parse","--show-toplevel"],repo)).trim()),repo)
+          ||!same(normalizeGitMetadataPath(repo,await git(["rev-parse","--git-common-dir"],repo),"git_common_dir"),common))
+          fail("WORKSPACE_CONTEXT_MISMATCH");
+        const head=(await git(["rev-parse","--verify","HEAD"],repo)).trim();
+        if(!gitSha1Pattern.test(head)||(await git(["branch","--list",branch],repo)).trim())
+          fail("PROJECT_WORKSPACE_GIT_PRECONDITION_FAILED");
+        const now=clock().toISOString(),reason="Nexa project workspace "+id;
+        // No Git mutation before this admission. The transaction lock is
+        // already held, and each later physical effect rechecks the fence.
+        await guard(beforeEffect);
+        await preparePaths();
+        await git(["worktree","add","-b",branch,root,head],repo);
+        await guard(assertAdmittedFence);
+        await safeDirectory(root);
+        await git(["worktree","lock","--reason",reason,root],repo);
+        const listing=(await git(["worktree","list","--porcelain","-z"],repo)).split("\0");
+        const entries=[];let entry=null;
+        for(const token of listing) {
+          if(token.startsWith("worktree ")){if(entry)entries.push(entry);entry={root:path.resolve(token.slice(9))};}
+          else if(entry&&token.startsWith("HEAD "))entry.head=token.slice(5);
+          else if(entry&&token.startsWith("branch refs/heads/"))entry.branch=token.slice(18);
+          else if(entry&&(token==="locked"||token.startsWith("locked ")))entry.locked=true;
+        }
+        if(entry)entries.push(entry);
+        const matches=entries.filter(e=>same(e.root,root));
+        const gitDir=normalizeGitMetadataPath(root,await git(["rev-parse","--git-dir"],root),"git_dir");
+        if(matches.length!==1||matches[0].head!==head||matches[0].branch!==branch||matches[0].locked!==true
+          ||!same(path.resolve((await git(["rev-parse","--show-toplevel"],root)).trim()),root)
+          ||!same(normalizeGitMetadataPath(root,await git(["rev-parse","--git-common-dir"],root),"git_common_dir"),common)
+          ||!inside(path.join(common,"worktrees"),gitDir)
+          ||(await git(["rev-parse","--verify","HEAD"],root)).trim()!==head
+          ||(await git(["symbolic-ref","--quiet","--short","HEAD"],root)).trim()!==branch)
+          fail("WORKSPACE_CONTEXT_MISMATCH");
+        await safeDirectory(root);await safeDirectory(gitDir);
+        const record={schema_version:1,workstream_id:workstreamId,revision:1,label:"Project workspace "+id,
+          purpose:"primary",state:"active",mode:"isolated",base_head:head,created_at:now,updated_at:now,last_activity_at:now,
+          parent_workstream_id:null,depends_on:[],declared_scope:[],metadata:{},workspace_id:id,
+          workspace:{workspace_id:id,workstream_id:workstreamId,workspace_type:"isolated_worktree",state:"active",repository_root:".",
+            worktree_relative_path:codec.workspaceRelativePath(id),branch_name:branch,base_head:head,created_at:now,updated_at:now,
+            locked:true,lock_reason:reason,git_worktree_head:head,revision:1,last_error:null}};
+        return Buffer.from(codec.encode({...registry,revision:registry.revision+1,updated_at:now,workstreams:[...registry.workstreams,record]}));
+      },
+      beforeEffect:()=>guard(assertAdmittedFence).then(()=>true)
+    });
+  }
+  return Object.freeze({publishWorkspace});
+}
+
+// Project-bound read service. All Git and transaction observations are supplied
+// by trusted host composition, never by the tool request. No legacy service,
+// global transaction lookup, or shared-workspace fallback is used.
+export function createProjectWorkspaceReadService({graph,gitRunner,assertTransactionAvailable}={}) {
+  const codec=createProjectWorkstreamRegistryCodec({binding:graph,layout:graph?.layout});
+  const tx=createProjectWorkstreamTransactions({graph});
+  if(typeof gitRunner!=="function"||typeof assertTransactionAvailable!=="function")
+    throw Object.assign(new Error("PROJECT_WORKSPACE_READ_HOST_REQUIRED"),{code:"PROJECT_WORKSPACE_READ_HOST_REQUIRED"});
+  const fail=code=>{throw Object.assign(new Error(code),{code});};
+  const same=(a,b)=>typeof a==="string"&&typeof b==="string"&&path.isAbsolute(a)&&path.isAbsolute(b)
+    &&path.resolve(a)===a&&path.resolve(b)===b&&(process.platform==="win32"?a.toLowerCase()===b.toLowerCase():a===b);
+  const repo=graph.repository_root,trees=graph.layout.worktree_root;
+  const common=path.join(repo,".git"),metadataRoot=path.join(common,"worktrees");
+  async function safeDirectory(root) {
+    const {realpath}=await import("node:fs/promises");
+    const s=await lstat(root);
+    if(!s.isDirectory()||s.isSymbolicLink()||!same(await realpath(root),root))fail("PROJECT_WORKSPACE_PATH_UNSAFE");
+  }
+  function recordFor(bytes,id) {
+    if(!workspaceIdPattern.test(id??""))fail("PROJECT_WORKSPACE_SCOPE_REQUIRED");
+    return codec.decode(bytes).workstreams.find(r=>r.mode==="isolated"&&r.workspace_id===id&&r.workspace)??null;
+  }
+  function ownerFor(r) {
+    if(!r)return null;
+    return Object.freeze({project_id:tx.project_id,repository_id:tx.repository_id,
+      workspace_id:r.workspace_id,workstream_id:r.workstream_id,revision:r.workspace.revision,
+      root:path.join(trees,r.workspace_id)});
+  }
+  // This is one project's durable observation, not a global uniqueness proof.
+  async function readOwnershipSnapshot(id) {
+    if(typeof id!=="string"||!workspaceIdPattern.test(id))fail("PROJECT_WORKSPACE_SCOPE_REQUIRED");
+    const bytes=await tx.readRegistryBytes();
+    const owner=ownerFor(recordFor(bytes,id));
+    return Object.freeze({project_id:tx.project_id,repository_id:tx.repository_id,project_revision:tx.project_revision,
+      registry_sha256:createHash("sha256").update(bytes).digest("hex"),owner});
+  }
+  async function lookupWorkspace(id) {
+    return (await readOwnershipSnapshot(id)).owner;
+  }
+  async function resolveExecutionContext(input,options={}) {
+    if(!input||typeof input!=="object"||Array.isArray(input)||Object.keys(input).join(",")!=="workspace_id"
+      ||typeof input.workspace_id!=="string"||!workspaceIdPattern.test(input.workspace_id)
+      ||!options||typeof options!=="object"||Array.isArray(options)||Object.keys(options).some(k=>k!=="mutation")
+      ||(options.mutation!==undefined&&typeof options.mutation!=="boolean"))fail("PROJECT_WORKSPACE_SCOPE_REQUIRED");
+    const id=input.workspace_id,mutation=options.mutation===true;
+    const before=await tx.readRegistryBytes(),r=recordFor(before,id);
+    if(!r)fail("WORKSPACE_NOT_FOUND");
+    if(r.workspace.state!=="active"||(mutation&&r.state!=="active"))fail("WORKSPACE_MUTATION_DENIED");
+    const owner=ownerFor(r),root=owner.root;
+    const context=Object.freeze({project_id:tx.project_id,repository_id:tx.repository_id,project_revision:tx.project_revision,
+      workspace_id:id,workstream_id:r.workstream_id,workspace_revision:r.workspace.revision});
+    const gate=async()=>{if(await assertTransactionAvailable(context)!==true)fail("PROJECT_WORKSPACE_TRANSACTION_UNAVAILABLE");};
+    await gate();
+    await safeDirectory(repo);await safeDirectory(trees);await safeDirectory(root);await safeDirectory(common);await safeDirectory(metadataRoot);
+    async function observe(args,cwd) {
+      const v=await gitRunner(Object.freeze(args),Object.freeze({cwd}));
+      if(typeof v?.stdout!=="string"||Buffer.byteLength(v.stdout,"utf8")>262144||v.exit_code!==0
+        ||v.execution_ok===false||v.signal!=null||v.timed_out||v.truncated||v.stdout_truncated||v.stderr_truncated)
+        fail("PROJECT_WORKSPACE_GIT_OBSERVATION_INVALID");
+      return v.stdout;
+    }
+    const entries=(await observe(["worktree","list","--porcelain","-z"],repo)).split("\0");
+    const matches=[];let entry=null;
+    for(const token of entries) {
+      if(token.startsWith("worktree ")){
+        if(entry&&same(entry.root,root))matches.push(entry);
+        entry={root:path.resolve(token.slice(9)),head:null,branch:null,locked:false};
+      } else if(entry&&token.startsWith("HEAD "))entry.head=token.slice(5);
+      else if(entry&&token.startsWith("branch refs/heads/"))entry.branch=token.slice(18);
+      else if(entry&&(token==="locked"||token.startsWith("locked ")))entry.locked=true;
+    }
+    if(entry&&same(entry.root,root))matches.push(entry);
+    const top=path.resolve((await observe(["rev-parse","--show-toplevel"],root)).trim());
+    const gitDir=normalizeGitMetadataPath(root,await observe(["rev-parse","--git-dir"],root),"git_dir");
+    const gitCommonDir=normalizeGitMetadataPath(root,await observe(["rev-parse","--git-common-dir"],root),"git_common_dir");
+    const head=(await observe(["rev-parse","--verify","HEAD"],root)).trim();
+    const branch=(await observe(["symbolic-ref","--quiet","--short","HEAD"],root)).trim();
+    const rel=path.relative(metadataRoot,gitDir);
+    if(!same(top,root)||!same(gitCommonDir,common)||!rel||path.isAbsolute(rel)||rel===".."||rel.startsWith(".."+path.sep)
+      ||!gitSha1Pattern.test(head)||matches.length!==1||matches[0].head!==head||matches[0].branch!==branch
+      ||branch!==r.workspace.branch_name||matches[0].locked!==r.workspace.locked)fail("WORKSPACE_CONTEXT_MISMATCH");
+    await safeDirectory(gitDir);await safeDirectory(root);await gate();
+    if(!(await tx.readRegistryBytes()).equals(before))fail("STALE_PROJECT_WORKSPACE_OBSERVATION");
+    return Object.freeze({workspace_id:id,workstream_id:r.workstream_id,workspace_type:"isolated_worktree",
+      root,branch,base_head:r.workspace.base_head,current_head:head,git_dir:gitDir,git_common_dir:gitCommonDir,
+      lifecycle_state:r.workspace.state,workstream_state:r.state,healthy:true,mutation_allowed:r.state==="active"});
+  }
+  return Object.freeze({project_id:tx.project_id,repository_id:tx.repository_id,project_revision:tx.project_revision,
+    lookupWorkspace,readOwnershipSnapshot,resolveExecutionContext});
 }
 
 function cloneRegistry(registry) {
@@ -549,8 +949,11 @@ export function createDevWorkstreamRegistryService({
   gitRunner = runFixedGit,
   removePath = rm,
   lockOwnerInspector = findWindowsPathLockOwners,
+  allocationGate,
 } = {}) {
   const storagePath = normalizeRegistryPath(registryPath);
+  if(allocationGate!==undefined&&typeof allocationGate?.withAllocation!=="function")
+    throw new Error("LEGACY_ALLOCATION_HOST_REQUIRED");
 
   const absoluteWorkspacePath = (workspaceId) => workspacePathForId(workspaceId, worktreeRootPath);
   const relativeWorkspacePath = (workspaceId) => workspaceRelativePath(workspaceId, worktreeRootPath, repositoryRoot);
@@ -658,7 +1061,7 @@ export function createDevWorkstreamRegistryService({
     }
   }
 
-  async function mutate(toolName, mutation) {
+  async function mutate(toolName, mutation, beforeEffect) {
     let mutationResult;
     await commitFileTransaction("dev-workstream-registry", [
       {
@@ -690,7 +1093,7 @@ export function createDevWorkstreamRegistryService({
     ], {
       tool: toolName,
       runtime: "development_workstream_registry",
-    });
+    },beforeEffect===undefined?{}:{beforeEffect});
     return mutationResult;
   }
 
@@ -729,7 +1132,19 @@ export function createDevWorkstreamRegistryService({
     const creation=isPiManagedMcpCall()?getMcpOperationReconciliationContext():null;
     const bootstrapBinding=getPiManagedBootstrapBinding();
 
-    return mutate(recoveryMode ? "dev_workspace_create_recovery_isolated" : "dev_workspace_create_isolated", async (registry) => {
+    // Trusted constructor injection only; no request can choose its guard.
+    // Take the global admission lock before the historical transaction lock.
+    async function execute(guard) {
+      if(allocationGate&&(!guard||!["beforeEffect","assertAdmittedFence","verifyExisting"].every(k=>typeof guard[k]==="function")))
+        throw new Error("LEGACY_ALLOCATION_HOST_REQUIRED");
+      let candidate=null,existing=null;
+      const checked=async value=>{if(await value!==true)throw new Error("LEGACY_ALLOCATION_FENCE_LOST");};
+      const beforePublish=guard?async()=>{
+        if(existing)await checked(guard.verifyExisting(existing.id,existing.revision));
+        else if(candidate)await checked(guard.assertAdmittedFence(candidate));
+        else throw new Error("WORKSPACE_ALLOCATION_EFFECT_NOT_ADMITTED");
+      }:undefined;
+      return mutate(recoveryMode ? "dev_workspace_create_recovery_isolated" : "dev_workspace_create_isolated", async (registry) => {
       const record = findRecord(registry, workstreamId);
       if (!record) throw new Error(`Unknown workstream: ${workstreamId}.`);
       if (terminalStateSet.has(record.state)) throw new Error("Terminal workstreams cannot create isolated workspaces.");
@@ -745,6 +1160,7 @@ export function createDevWorkstreamRegistryService({
         const observed=await inspectRegisteredWorkspace(record.workspace);
         if(record.workspace?.state!=="active" || !observed.healthy || !observed.locked
           || record.revision!==record.metadata.pi_workspace_creation_revision) throw new Error("WORKSPACE_RECONCILIATION_REQUIRED");
+        if(guard)existing={id:record.workspace_id,revision:record.workspace.revision};
         return { ...record.workspace,workstream_revision:record.revision,workspace_reconciled:true };
       }
       assertExpectedRevision(record, expectedRevision);
@@ -753,7 +1169,7 @@ export function createDevWorkstreamRegistryService({
         throw new Error("Recovery workspace creation requires a server-created checkpoint recovery workstream.");
       }
 
-      await ensureSafeWorktreeRoot(worktreeRootPath);
+      if(!guard)await ensureSafeWorktreeRoot(worktreeRootPath);
       const unregistered = await findUnregisteredServerWorktrees(registry);
       if (unregistered.length > 0) {
         const error = new Error("Unregistered server-owned worktree metadata exists; reconciliation is required before creating another isolated workspace.");
@@ -808,9 +1224,12 @@ export function createDevWorkstreamRegistryService({
 
       let added = false;
       try {
+        if(guard){await checked(guard.beforeEffect(workspaceId));candidate=workspaceId;}
+        if(guard){await ensureSafeWorktreeRoot(worktreeRootPath);await checked(guard.assertAdmittedFence(workspaceId));}
         await gitRunner(["worktree", "add", "-b", branchName, absolutePath, record.base_head], { cwd: repositoryRoot, timeout: 60_000 });
         added = true;
         const reason = `Writer Workbench active workspace ${workspaceId}`;
+        if(guard)await checked(guard.assertAdmittedFence(workspaceId));
         await gitRunner(["worktree", "lock", "--reason", reason, absolutePath], { cwd: repositoryRoot });
         const health = await inspectRegisteredWorkspace(record.workspace);
         if (!health.filesystem_path_exists || !health.git_worktree_mapping_exists || !health.registered_branch_matches) {
@@ -838,13 +1257,19 @@ export function createDevWorkstreamRegistryService({
           main_uncommitted_changes_copied: false,
         });
       } catch (error) {
-        if (added) {
+        // Under a global fence, uncertain admitted effects are preserved for
+        // reviewed reconciliation instead of performing unguarded Git cleanup.
+        if (added && !guard) {
           try { await gitRunner(["worktree", "unlock", absolutePath], { cwd: repositoryRoot }); } catch {}
           try { await gitRunner(["worktree", "remove", absolutePath], { cwd: repositoryRoot }); } catch {}
         }
         throw error;
       }
-    });
+    },beforePublish);
+    }
+    if(!allocationGate)return execute();
+    return allocationGate.withAllocation(Object.freeze({workstream_id:workstreamId,recovery:recoveryMode,
+      repository_root:repositoryRoot,registry_path:storagePath,worktree_root:worktreeRootPath}),execute);
   }
 
   // Read-only physical evidence. Missing/partial evidence stays ambiguous; this

@@ -557,7 +557,7 @@ internal static class PowerShellAppContainer {
             guardian = new ProfileGuardian(name);
             Marshal.ThrowExceptionForHR(DeriveAppContainerSidFromAppContainerName(name, out sid));
             var package = new SecurityIdentifier(sid);
-            if (fixedGit) {
+            if (fixedGit || (fixedHermeticCore && args[3] == "fixed-multi-project-core")) {
                 // Grant metadata/traversal on the newly provisioned job root
                 // only. Never grant listing, content read, write, inheritance
                 // or access to the volume root or any existing ancestor.
@@ -657,7 +657,8 @@ internal static class PowerShellAppContainer {
             // Each direct Node route has a server-fixed entrypoint and identical token/job controls.
             // The legacy PowerShell route and its working-directory behavior are unchanged.
             var command = new StringBuilder(fixedHermeticCore
-                ? "\"" + executable + "\" \"" + fixedEntrypoint + "\""
+                ? "\"" + executable + "\" " + (args[3].StartsWith("fixed-multi-project-", StringComparison.Ordinal)
+                    ? "--test-reporter=dot " : "") + "\"" + fixedEntrypoint + "\""
                 : "\"" + executable + "\" -NoLogo -NoProfile -NonInteractive -EncodedCommand " + Convert.ToBase64String(Encoding.Unicode.GetBytes(loader)));
             if (!guardian.Alive) throw new InvalidOperationException("Profile guardian exited before guest launch");
             Require(CreateProcess(executable, command, IntPtr.Zero, IntPtr.Zero, true, Suspended | UnicodeEnvironment | ExtendedStartup | NoWindow, env, cwd, ref startup, out child));

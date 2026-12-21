@@ -21,7 +21,7 @@ function fixture() {
   const owners=new Map([[oa.workspace_id,oa],[ob.workspace_id,ob]]);
   const projects=new Map([[a.project_id,a],[b.project_id,b]]);
   const calls=[];
-  let resolveHook=null,serviceHook=null,contextHook=null;
+  let resolveHook=null,serviceHook=null,contextHook=null,lifecycleHook=null;
   const router=createNexaProjectWorkspaceRouter({
     registry:{async resolve(q){
       if(q.principal!=="operator")throw Object.assign(new Error("PERMISSION_DENIED"),err("PERMISSION_DENIED"));
@@ -44,11 +44,16 @@ function fixture() {
           Object.assign(c,{base_head:"1".repeat(40),current_head:"2".repeat(40),lifecycle_state:"active",workstream_state:"active",healthy:true,mutation_allowed:true});
           return contextHook?contextHook(c,p,opts):c;
         }};
+      services.workstreamLifecycle={project_id:p.project_id,repository_id:p.repository_id,project_revision:p.revision,
+        async readLifecycle(context){
+          const value={context,workstream_revision:7,workstream_state:"active",lifecycle_state:"active"};
+          return lifecycleHook?lifecycleHook(value):value;
+        }};
       return serviceHook?serviceHook(services,p):services;
     }
   });
   const req=(p,o)=>({principal:"operator",project_id:p.project_id,repository_id:p.repository_id,workspace_id:o.workspace_id});
-  return {a,b,oa,ob,owners,projects,calls,router,req,setResolve:f=>resolveHook=f,setService:f=>serviceHook=f,setContext:f=>contextHook=f};
+  return {a,b,oa,ob,owners,projects,calls,router,req,setResolve:f=>resolveHook=f,setService:f=>serviceHook=f,setContext:f=>contextHook=f,setLifecycle:f=>lifecycleHook=f};
 }
 test("independent parallel project routing and project-specific target branch",async()=>{
   const f=fixture();
@@ -99,4 +104,21 @@ test("denied principal, unhealthy workspace and paused mutation never authorize 
   f.setContext(c=>({...c,workstream_state:"paused"}));
   await assert.rejects(f.router.resolve(f.req(f.a,f.oa),{mutation:true}),err("WORKSPACE_MUTATION_DENIED"));
   const read=await f.router.resolve(f.req(f.a,f.oa));assert.equal(read.effect_authorized,false);
+});
+
+test("nonlegacy routing requires durable lifecycle identity and refuses stale service state",async()=>{
+  const f=fixture(),q=f.req(f.b,f.ob);
+  f.setService(s=>({...s,workstreamLifecycle:null}));
+  await assert.rejects(f.router.resolve(q),err("PROJECT_DURABLE_LIFECYCLE_REQUIRED"));
+  f.setService(null);
+  f.setLifecycle(x=>({...x,context:{...x.context,workspace_revision:2}}));
+  await assert.rejects(f.router.resolve(q),err("PROJECT_DURABLE_LIFECYCLE_MISMATCH"));
+  f.setLifecycle(x=>({...x,workstream_state:"paused"}));
+  await assert.rejects(f.router.resolve(q,{mutation:true}),err("WORKSPACE_MUTATION_DENIED"));
+  await assert.rejects(f.router.resolve(q),err("PROJECT_DURABLE_LIFECYCLE_MISMATCH"));
+  f.setContext(c=>({...c,workstream_state:"paused",mutation_allowed:false}));
+  assert.equal((await f.router.resolve(q)).workstream_state,"paused");
+  f.setContext(null);let observations=0;
+  f.setLifecycle(x=>({...x,workstream_revision:7+observations++}));
+  await assert.rejects(f.router.resolve(q),err("STALE_PROJECT_LIFECYCLE_BINDING"));
 });

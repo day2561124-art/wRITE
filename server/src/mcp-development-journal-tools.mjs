@@ -32,7 +32,7 @@ import { TRPG_LAUNCH_RESOLUTION, TRPG_LAUNCH_RESOLUTION_TOOL, TRPG_LAUNCH_OUTCOM
 import { restartResolutionKind, restartResolutionTool, restartParentId, restartChildId, validateRestartProof, validateRestartResolution } from "./mcp-trpg-gateway-restart-resolution.mjs";
 import { TRPG_RESUME_KIND, TRPG_RESUME_TOOL, TRPG_RESUME_RESULT, trpgResumeProofs, validateTrpgResumeResolution, verifyTrpgResumeEvidence } from "./mcp-trpg-supervisor-resume-resolution.mjs";
 import { isPowerShellPreDispatchFailure } from "./mcp-powershell-predispatch-failure.mjs";
-import { SCOPED_TEST_REJECTION_KIND, SCOPED_TEST_REJECTION_TOOL, validateScopedTestRejectionResolution, inspectReviewedScopedTestSource, isScopedTestPreDispatchFailure } from "./mcp-scoped-test-rejection-recovery.mjs";
+import { SCOPED_TEST_REJECTION_KIND, SCOPED_TEST_REJECTION_TOOL, validateScopedTestRejectionResolution, inspectReviewedScopedTestSource } from "./mcp-scoped-test-rejection-recovery.mjs";
 import { isJournalIsolationFailure, journalIncident, journalIsolationError, journalIsolationOverlaps,
   journalOperationScope } from "./mcp-development-journal-isolation.mjs";
 import { projectPaths, projectRoot } from "./project-paths.mjs";
@@ -398,12 +398,19 @@ function normalizeTargets(targets = []) {
   });
 }
 
-function boundedResultMetadata(value) {
+function boundedResultMetadata(value, event) {
   if (value === undefined || value === null) return {};
   if (!isObject(value)) throw new Error("result metadata must be an object.");
   const output = {};
   for (const [key, raw] of Object.entries(value).slice(0, 64)) {
     if (!/^[A-Za-z0-9_.-]{1,80}$/u.test(key)) continue;
+    // This is a content-addressed identity, not checkpoint file content.
+    // Preserve only the typed digest of a completed checkpoint creation.
+    if (key === "checkpoint_content_id") {
+      if (event?.operation_type === "checkpoint_create" && event.tool_name === "dev_workspace_create_checkpoint"
+        && event.stage === "operation_completed" && typeof raw === "string" && sha256Pattern.test(raw)) output[key] = raw;
+      continue;
+    }
     if(key==='pre_dispatch_record'&&typeof raw==='string'&&raw.length<=2048){
       let proof;try{proof=JSON.parse(raw);}catch{throw new Error('INVALID_ISOLATION_BARRIER');}
       if(proof.protocol!=='writer-workbench/isolation-before-handler/v1'
@@ -476,7 +483,7 @@ function normalizeBaseEvent(input, { sequence, previousEventHash, eventId, times
     reconciles_event_id: input.reconciles_event_id ?? null,
     targets: normalizeTargets(input.targets ?? []),
     links: normalizeLinks(input.links ?? []),
-    result: boundedResultMetadata(input.result ?? {}),
+    result: boundedResultMetadata(input.result ?? {}, input),
     previous_event_hash: previousEventHash,
     event_hash: null,
   };
@@ -560,13 +567,13 @@ function validateHead(head) {
   return head;
 }
 
-async function readHead(headPath) {
+async function readHead(headPath, requireExisting=false) {
   try {
     const info = await lstat(headPath);
     if (info.isSymbolicLink() || !info.isFile() || info.size > 64 * 1024) throw new Error("Journal head path is unsafe.");
     return validateHead(JSON.parse(await readFile(headPath, "utf8")));
   } catch (error) {
-    if (error?.code === "ENOENT") return emptyHead();
+    if (!requireExisting && error?.code === "ENOENT") return emptyHead();
     throw error;
   }
 }
@@ -626,7 +633,7 @@ function isTransientJournalVerificationError(error) {
   return ["JOURNAL_LOCK_CONTENDED", "JOURNAL_SNAPSHOT_UNSTABLE", "JOURNAL_LOCK_RELEASE_FAILED"].includes(error?.code);
 }
 
-async function acquireJournalLock(lockPath, { timeoutMs = DEV_JOURNAL_LOCK_ACQUIRE_TIMEOUT_MS } = {}) {
+async function acquireJournalLock(lockPath, { timeoutMs = DEV_JOURNAL_LOCK_ACQUIRE_TIMEOUT_MS, provisioned=false } = {}) {
   const startedAt = Date.now();
   let attempt = 0;
   while (true) {
@@ -636,6 +643,7 @@ async function acquireJournalLock(lockPath, { timeoutMs = DEV_JOURNAL_LOCK_ACQUI
       return handle;
     } catch (error) {
       if (!["EEXIST", "EPERM", "EBUSY"].includes(error?.code)) throw error;
+      if(provisioned)throw journalLockContentionError(timeoutMs);
       try {
         const record = JSON.parse(await readFile(lockPath, "utf8"));
         if (record.hostname === os.hostname() && !isProcessRunning(record.pid)) {
@@ -695,6 +703,55 @@ function parseEvent(raw) {
   return event;
 }
 
+// Pure codec for a host-selected read-only recovery evidence snapshot.
+// The caller must prove physical stability and ownership. No I/O, lock,
+// health mutation, resolution, or admission is performed by this codec.
+export function validateDevJournalRecoveryEvidence({headText,entries}={}) {
+  const head=validateHead(JSON.parse(headText));
+  if(!Array.isArray(entries)||entries.length>10000||entries.length!==head.latest_sequence)
+    throw new Error("RECOVERY_JOURNAL_CARDINALITY_MISMATCH");
+  let previous=null,totalBytes=0;
+  const events=[],operations=new Map(),keys=new Set(),eventIds=new Set();
+  for(const item of entries){
+    if(typeof item?.text!=="string"||typeof item.name!=="string")throw new Error("RECOVERY_JOURNAL_EVIDENCE_INVALID");
+    totalBytes+=Buffer.byteLength(item.text,"utf8");
+    if(totalBytes>64*1024*1024)throw new Error("RECOVERY_JOURNAL_EVIDENCE_LIMIT");
+    const event=parseEvent(item.text);
+    if(event.sequence!==events.length+1||event.previous_event_hash!==previous
+      ||item.name!==eventFilename(event.sequence,event.journal_event_id)||eventIds.has(event.journal_event_id))
+      throw new Error("RECOVERY_JOURNAL_CHAIN_MISMATCH");
+    if(!/^dev_workspace_[a-f0-9]{24}$/u.test(event.workspace_id??"")||!workstreamIdPattern.test(event.workstream_id??""))
+      throw new Error("RECOVERY_JOURNAL_SCOPE_MISMATCH");
+    // Historical terminal resolutions require their own specialized proof.
+    // Refuse rather than interpreting them as ordinary successful effects.
+    if(event.operation_type==="pi_terminal_resolution"||event.stage==="operation_recovered")
+      throw new Error("RECOVERY_JOURNAL_REVIEW_UNSUPPORTED");
+    if(event.stage==="operation_started"){
+      if(operations.has(event.operation_id)||event.reconciliation_key&&keys.has(event.reconciliation_key))
+        throw new Error("RECOVERY_JOURNAL_ADMISSION_MISMATCH");
+      operations.set(event.operation_id,{start:event,terminal:null});
+      if(event.reconciliation_key)keys.add(event.reconciliation_key);
+    }else{
+      const op=operations.get(event.operation_id),start=op?.start;
+      if(!start||op.terminal||!terminalStageSet.has(event.stage)
+        ||["workspace_id","workstream_id","operation_type","tool_name","parent_operation_id"].some(k=>event[k]!==start[k])
+        ||(event.reconciliation_key??null)!==(start.reconciliation_key??null)
+        ||(event.request_fingerprint_sha256??null)!==(start.request_fingerprint_sha256??null))
+        throw new Error("RECOVERY_JOURNAL_OPERATION_MISMATCH");
+      op.terminal=event;
+    }
+    previous=event.event_hash;eventIds.add(event.journal_event_id);events.push(event);
+  }
+  if(head.latest_event_hash!==previous||head.latest_event_id!==(events.at(-1)?.journal_event_id??null))
+    throw new Error("RECOVERY_JOURNAL_HEAD_MISMATCH");
+  for(const {start} of operations.values()){
+    if(start.parent_operation_id!==null&&(!operations.has(start.parent_operation_id)
+      ||operations.get(start.parent_operation_id).start.sequence>=start.sequence))
+      throw new Error("RECOVERY_JOURNAL_PARENT_MISMATCH");
+  }
+  return {head,events,operations};
+}
+
 async function listEventFiles(eventsPath) {
   const { readdir } = await import("node:fs/promises");
   const entries = await readdir(eventsPath, { withFileTypes: true });
@@ -727,6 +784,8 @@ async function mapJournalFilesBounded(files, callback) {
 
 export function createDevOperationJournalService({
   storageRoot = DEV_JOURNAL_STORAGE_ROOT,
+  projectStorageGuard,
+  projectAppendGuard,
   clock = () => new Date(),
   operationIdGenerator = generateOperationId,
   eventIdGenerator = generateEventId,
@@ -752,6 +811,28 @@ export function createDevOperationJournalService({
   }
   const headPath = path.join(storageRoot, "head.json");
   const lockPath = path.join(storageRoot, "append.lock");
+  async function storage(){
+    if(!projectStorageGuard)return ensureStorageRoot(storageRoot);
+    await projectStorageGuard();
+    return {eventsPath:path.join(storageRoot,"events")};
+  }
+  async function lockJournal(){
+    await projectStorageGuard?.();
+    return acquireJournalLock(lockPath,{timeoutMs:lockAcquireTimeoutMs,provisioned:!!projectStorageGuard});
+  }
+  async function assertLock(handle){
+    if(!projectStorageGuard)return;
+    await projectStorageGuard();
+    const expected=await handle.stat({bigint:true}),actual=await lstat(lockPath,{bigint:true});
+    if(!actual.isFile()||actual.nlink!==1n||!actual.ino||actual.dev!==expected.dev||actual.ino!==expected.ino)
+      throw Object.assign(new Error("Project journal lock replaced"),{code:"JOURNAL_LOCK_LOST"});
+  }
+  async function unlockJournal(handle){
+    if(!projectStorageGuard)return releaseJournalLock(handle,lockPath);
+    try{await assertLock(handle);}catch(error){await handle.close();throw error;}
+    // No stale-lock removal or delayed delete against a replacement.
+    try{await rm(lockPath);}finally{await handle.close();}
+  }
   let runtimeHealth = "healthy";
   let reconciliationRequired = false;
   let lastHealthError = null;
@@ -814,10 +895,10 @@ export function createDevOperationJournalService({
 
   async function captureSnapshot(eventsPath, timing) {
     const lockStart = timing && performance.now();
-    const lockHandle = await acquireJournalLock(lockPath, { timeoutMs: lockAcquireTimeoutMs });
+    const lockHandle = await lockJournal();
     if (timing) timing.lock_wait_ms += performance.now() - lockStart;
     try {
-      const head = await readHead(headPath);
+      const head = await readHead(headPath,!!projectStorageGuard);
       const listStart = timing && performance.now();
       const files = await listEventFiles(eventsPath);
       if (timing) {
@@ -835,7 +916,7 @@ export function createDevOperationJournalService({
       }
       return { head, files };
     } finally {
-      await releaseJournalLock(lockHandle, lockPath);
+      await unlockJournal(lockHandle);
     }
   }
 
@@ -1312,7 +1393,7 @@ export function createDevOperationJournalService({
       prefix_metadata_ms: 0, suffix_load_ms: 0, classification_ms: 0,
     } : null;
     try {
-      const { eventsPath } = await ensureStorageRoot(storageRoot);
+      const { eventsPath } = await storage();
       let verified = verifiedSnapshot ?? { head: emptyHead(), files: [], events: [], versions: [] };
       let snapshot = await captureSnapshot(eventsPath, timing);
       for (let pass = 0; pass < DEV_JOURNAL_VERIFY_MAX_CATCHUP_PASSES; pass += 1) {
@@ -1363,7 +1444,7 @@ export function createDevOperationJournalService({
 
   async function append(input, {beforeAppend, initialVerification} = {}) {
     if (runtimeHealth === "corrupt") throw new Error(`JOURNAL_CORRUPT: ${lastHealthError ?? "journal integrity failure"}`);
-    const { eventsPath } = await ensureStorageRoot(storageRoot);
+    const { eventsPath } = await storage();
     // Reuse the verified immutable snapshot and the same head-CAS contract as
     // Pi projection publication. No event-body I/O runs under the append lock.
     for (let pass = 0; pass < DEV_JOURNAL_VERIFY_MAX_CATCHUP_PASSES; pass += 1) {
@@ -1372,10 +1453,10 @@ export function createDevOperationJournalService({
       // attempt; never cache it for a later operation or accept it from MCP.
       // On head drift, repeat full physical verification as before.
       const verification = pass === 0 && initialVerification ? initialVerification : await verify();
-      const lockHandle = await acquireJournalLock(lockPath, { timeoutMs: lockAcquireTimeoutMs });
+      const lockHandle = await lockJournal();
       try {
         if (runtimeHealth === "corrupt") throw new Error(`JOURNAL_CORRUPT: ${lastHealthError ?? "journal integrity failure"}`);
-        const head = await readHead(headPath);
+        const head = await readHead(headPath,!!projectStorageGuard);
         if (canonicalJson(head) !== canonicalJson(verification.head)) continue;
         await beforeAppend?.(verification);
         if (input.stage === "operation_started" && input.operation_type !== "pi_terminal_resolution" && explicitDegraded) {
@@ -1420,10 +1501,36 @@ export function createDevOperationJournalService({
           const conflict = verification.isolated_operations.find(incident => journalIsolationOverlaps(incident.scope, scope));
           if (conflict) throw journalIsolationError(conflict);
         }
+        if(projectAppendGuard){
+          event.project_scope=await projectAppendGuard(event,verification.events);
+          // Only the validated physical child can supply the digest. The
+          // general metadata filter continues to discard arbitrary content.
+          if(event.operation_type==="mcp_mutation"&&event.stage==="operation_completed"
+            &&event.tool_name==="dev_workspace_create_checkpoint"){
+            const matches=verification.events.filter(e=>e.stage==="operation_started"
+              &&e.parent_operation_id===event.operation_id);
+            const child=matches[0],proof=event.result;
+            const terminal=verification.events.find(e=>e.operation_id===child?.operation_id&&e.stage==="operation_completed");
+            const digest=terminal?.result?.checkpoint_content_id;
+            if(matches.length!==1||child.operation_type!=="checkpoint_create"||child.tool_name!==event.tool_name
+              ||child.operation_id!==proof.provenance_operation_id||child.result?.checkpoint_id!==proof.checkpoint_id
+              ||child.result?.workspace_snapshot_id!==proof.workspace_snapshot_id
+              ||terminal?.result?.checkpoint_id!==proof.checkpoint_id||terminal?.result?.manifest_identity!==proof.manifest_identity
+              ||typeof digest!=="string"||!sha256Pattern.test(digest)||digest!==input.result?.checkpoint_content_id
+              ||!child.project_scope||!terminal.project_scope
+              ||canonicalJson(child.project_scope)!==canonicalJson(event.project_scope)
+              ||canonicalJson(terminal.project_scope)!==canonicalJson(event.project_scope))
+              throw new Error("PROJECT_CHECKPOINT_RECEIPT_MISMATCH");
+            proof.checkpoint_content_id=digest;
+          }
+          event.event_hash=computeEventHash(event);
+        }
         const encoded = `${canonicalJson(event)}\n`;
         if (Buffer.byteLength(encoded, "utf8") > DEV_JOURNAL_MAX_EVENT_BYTES) throw new Error(`Journal event exceeds ${DEV_JOURNAL_MAX_EVENT_BYTES} bytes.`);
         const eventPath = path.join(eventsPath, eventFilename(sequence, eventId));
+        await assertLock(lockHandle);
         await writeExclusiveDurableFile(eventPath, encoded);
+        await assertLock(lockHandle);
         if(input.tool_name===ISOLATION_RESOLUTION_TOOL)await isolationResolutionPublicationHook?.('after_event_before_head',{stage:input.stage});
         if(input.tool_name==="pi.journal.resolve_powershell_effect")await powershellResolutionPublicationHook?.('after_event_before_head',{stage:input.stage});
         await atomicWriteJson(headPath, {
@@ -1434,7 +1541,7 @@ export function createDevOperationJournalService({
         });
         return event;
       } finally {
-        await releaseJournalLock(lockHandle, lockPath);
+        await unlockJournal(lockHandle);
       }
     }
     throw journalSnapshotUnstableError();
@@ -1451,10 +1558,10 @@ export function createDevOperationJournalService({
   // No event is rewritten/deleted; unknown tails and physical mutations remain fail-safe.
   async function recoverExecutionPublication({ validateHistory } = {}) {
     if (typeof validateHistory !== "function" || explicitDegraded) throw new Error("CORRUPT_STATE");
-    const { eventsPath } = await ensureStorageRoot(storageRoot);
-    const handle = await acquireJournalLock(lockPath, { timeoutMs: lockAcquireTimeoutMs });
+    const { eventsPath } = await storage();
+    const handle = await lockJournal();
     try {
-      const head = await readHead(headPath);
+      const head = await readHead(headPath,!!projectStorageGuard);
       const files = await listEventFiles(eventsPath);
       const count = files.length - head.latest_sequence;
       if (count === 0) return { recovered: false };
@@ -1535,7 +1642,7 @@ export function createDevOperationJournalService({
       await executionPublicationHook?.("after_recovery_head");
       return { recovered: true, outcome: terminalEvent.stage === "operation_completed" ? "published" : "not_published",
         operation_id: started.operation_id };
-    } finally { await releaseJournalLock(handle, lockPath); }
+    } finally { await unlockJournal(handle); }
   }
 
   async function readProductionRoutes() {
@@ -1551,10 +1658,10 @@ export function createDevOperationJournalService({
     await assertMutationAllowed();
     for (let pass = 0; pass < DEV_JOURNAL_VERIFY_MAX_CATCHUP_PASSES; pass += 1) {
       const verification = await verify();
-      const { eventsPath } = await ensureStorageRoot(storageRoot);
-      const handle = await acquireJournalLock(lockPath, { timeoutMs: lockAcquireTimeoutMs });
+      const { eventsPath } = await storage();
+      const handle = await lockJournal();
       try {
-        const head = await readHead(headPath);
+        const head = await readHead(headPath,!!projectStorageGuard);
         if (canonicalJson(head) !== canonicalJson(verification.head)) continue;
         const history = verification.events.filter(event => event.operation_type === "pi_production_route" && event.stage === "operation_completed");
         const prior = validateHistory(history);
@@ -1590,7 +1697,7 @@ export function createDevOperationJournalService({
           latest_sequence: completed.sequence, latest_event_id: completed.journal_event_id, latest_event_hash: completed.event_hash });
         await executionPublicationHook?.("route_after_head");
         return completed;
-      } finally { await releaseJournalLock(handle, lockPath); }
+      } finally { await unlockJournal(handle); }
     }
     throw journalSnapshotUnstableError();
   }
@@ -1645,7 +1752,7 @@ export function createDevOperationJournalService({
       } else {
         verification = await verifyMutationAllowed();
       }
-      const { eventsPath } = await ensureStorageRoot(storageRoot);
+      const { eventsPath } = await storage();
       // Validate the captured immutable history and candidate before taking the
       // append lock. Exact head CAS below discards this work on any publication.
       const history = executionProjectionEvents(verification.events);
@@ -1706,11 +1813,11 @@ export function createDevOperationJournalService({
         // On head drift the stale candidate result is discarded, as before.
         publicationFailure = { error };
       }
-      const handle = await acquireJournalLock(lockPath, { timeoutMs: lockAcquireTimeoutMs });
+      const handle = await lockJournal();
       try {
         if (runtimeHealth === "corrupt") throw new Error(`JOURNAL_CORRUPT: ${lastHealthError ?? "journal integrity failure"}`);
         if (explicitDegraded) throw Object.assign(new Error(`JOURNAL_${runtimeHealth.toUpperCase()}: development mutation is blocked until journal reconciliation succeeds.`), {code:`JOURNAL_${runtimeHealth.toUpperCase()}`});
-        const head = await readHead(headPath);
+        const head = await readHead(headPath,!!projectStorageGuard);
         if (canonicalJson(head) !== canonicalJson(verification.head)) continue;
         // Trusted host admission authority runs inside the same CAS/append lock as publication.
         if (expected_revision === 0 && admissionGuard !== undefined) {
@@ -1723,17 +1830,21 @@ export function createDevOperationJournalService({
         }
         if (publicationFailure) throw publicationFailure.error;
         const { started, completed, encoded } = publication;
+        await projectAppendGuard?.(completed,verification.events);
+        await assertLock(handle);
         await executionPublicationHook?.("before_events");
         await writeExclusiveDurableFile(path.join(eventsPath, eventFilename(started.sequence, started.journal_event_id)), encoded[0]);
         await executionPublicationHook?.("after_started");
+        await assertLock(handle);
         await writeExclusiveDurableFile(path.join(eventsPath, eventFilename(completed.sequence, completed.journal_event_id)), encoded[1]);
         await executionPublicationHook?.("after_completed");
+        await assertLock(handle);
         await atomicWriteJson(headPath, { schema_version: DEV_JOURNAL_SCHEMA_VERSION,
           latest_sequence: completed.sequence, latest_event_id: completed.journal_event_id, latest_event_hash: completed.event_hash });
         await executionPublicationHook?.("after_head");
         return completed;
       } finally {
-        await releaseJournalLock(handle, lockPath);
+        await unlockJournal(handle);
       }
     }
     throw journalSnapshotUnstableError();
@@ -2321,7 +2432,7 @@ export function createDevOperationJournalService({
             ||e.tool_name!==(scopedTestRejection?SCOPED_TEST_REJECTION_TOOL:interruptedLauncher?"pi.journal.resolve_completed_powershell":"pi.journal.resolve_integration_preflight")||e.result?.resolution_record!==canonicalJson(input)
             ||e.diagnostic.hostname!==os.hostname()||e.diagnostic.owner_pid!==process.pid&&isProcessRunning(e.diagnostic.owner_pid);
         }))throw new Error("RESOLUTION_OWNER_STILL_ACTIVE");
-      if(scopedTestRejection)await inspectReviewedScopedTestSource(input);
+      if(scopedTestRejection)await inspectReviewedScopedTestSource();
       else if(interruptedLauncher)await inspectInterruptedLauncherEvidence(snapshot.events,input);
       else await inspectIntegrationPreflightEvidence(input);
     };
@@ -2643,13 +2754,36 @@ export function createDevOperationJournalService({
     }
   }
 
+// A refused dispatch has no test child. The only accepted proof is the
+// exact scoped failed parent with a consumed launch capability.
+function verifiedUndispatchedTest(events,started,terminal){
+  const r=terminal?.result;
+  if(!started.project_scope||started.tool_name!=="dev_run_tests"||started.operation_type!=="mcp_mutation"
+    ||terminal?.stage!=="operation_failed"||terminal.operation_id!==started.operation_id
+    ||terminal.tool_name!==started.tool_name||terminal.operation_type!==started.operation_type
+    ||terminal.workspace_id!==started.workspace_id||terminal.workstream_id!==started.workstream_id
+    ||!terminal.project_scope||canonicalJson(started.project_scope)!==canonicalJson(terminal.project_scope)
+    ||events.some(e=>e.parent_operation_id===started.operation_id)
+    ||!["mcp_multi_project_core","mcp_multi_project_git"].includes(r?.suite)
+    ||typeof r.input_manifest_sha256!=="string"||!sha256Pattern.test(r.input_manifest_sha256)
+    ||started.request_fingerprint_sha256!==fingerprintMcpMutationRequest(started.tool_name,
+      {suite:r.suite,workspace_id:started.workspace_id}))return null;
+  const proof={outcome:"failed_no_effect",verification_aborted:"GRANT_LOST",passed:false,suite:r.suite,
+    input_manifest_sha256:r.input_manifest_sha256,launch_prevented:true,cleanup_pending:false,
+    workspace_writes:false,reconciliation_required:false};
+  if(canonicalJson(r)!==canonicalJson(proof))return null;
+  return {...proof,parent_operation_id:started.operation_id,parent_started_hash:started.event_hash,
+    parent_terminal_hash:terminal.event_hash};
+}
+
 // Pure projection from the caller's freshly VERIFIED immutable Journal snapshot.
 // A full test response may exceed Pi's bounded receipt or be lost in transport.
 // Only the exact completed MCP parent and one bound complete test child can
 // supply result facts; no test is dispatched, exit code inferred or event edited.
 function verifiedMcpTestResult(events,started,terminal) {
+  const aborted=started.project_scope&&terminal?.result?.outcome==="verification_aborted";
   if(started.operation_type!=='mcp_mutation'||started.tool_name!=='dev_run_tests'
-    ||terminal?.stage!=='operation_completed'||terminal.result?.outcome!=='intended_effect_observed')return null;
+    ||terminal?.stage!=='operation_completed'||(!aborted&&terminal.result?.outcome!=='intended_effect_observed'))return null;
   const children=events.filter(e=>e.parent_operation_id===started.operation_id&&e.stage==='operation_started');
   if(children.length!==1)return null;
   const child=children[0],own=events.filter(e=>e.operation_id===child.operation_id),done=own.find(e=>e.stage!=='operation_started');
@@ -2658,6 +2792,26 @@ function verifiedMcpTestResult(events,started,terminal) {
     ||![child,done].every(e=>e.workspace_id===started.workspace_id&&e.workstream_id===started.workstream_id)
     ||!(started.sequence<child.sequence&&child.sequence<done.sequence&&done.sequence<terminal.sequence))return null;
   const a=child.result,r=done.result;
+  if(aborted){
+    const proof=terminal.result,prevented=r?.launch_prevented===true;
+    if(proof.verification_aborted!=="GRANT_LOST"||proof.passed!==false||proof.child_terminal_hash!==done.event_hash
+      ||proof.child_operation_id!==child.operation_id||done.parent_operation_id!==started.operation_id
+      ||![child,done,terminal].every(e=>e.project_scope&&canonicalJson(e.project_scope)===canonicalJson(started.project_scope))
+      ||!["mcp_multi_project_core","mcp_multi_project_git"].includes(a?.suite)||r?.suite!==a.suite
+      ||!gitSha1Pattern.test(a.head??"")||a.head!==r.head||!sha256Pattern.test(a.workspace_snapshot_id??"")
+      ||a.workspace_snapshot_id!==r.workspace_snapshot_id||!sha256Pattern.test(r.input_manifest_sha256??"")
+      ||r.cleanup_pending!==false||r.workspace_writes!==false
+      ||(prevented?r.job_terminated!==undefined||r.verification_aborted!=="GRANT_LOST":r.job_terminated!==true)
+      ||(r.verification_aborted==="GRANT_LOST"?r.passed!==false:
+        !sha256Pattern.test(r.verification_manifest_sha256??"")||r.isolation_mode!=="appcontainer")
+      ||started.request_fingerprint_sha256!==fingerprintMcpMutationRequest("dev_run_tests",{suite:a.suite,workspace_id:started.workspace_id}))return null;
+    return {suite:a.suite,head:r.head,workspace_snapshot_id:r.workspace_snapshot_id,
+      verification_aborted:"GRANT_LOST",passed:false,launch_prevented:prevented,
+      ...(prevented?{}:{job_terminated:true}),cleanup_pending:false,workspace_writes:false,
+      input_manifest_sha256:r.input_manifest_sha256,test_operation_id:child.operation_id,
+      test_started_event_hash:child.event_hash,test_terminal_event_hash:done.event_hash,
+      parent_operation_id:started.operation_id,parent_terminal_hash:terminal.event_hash};
+  }
   if(typeof a?.suite!=='string'||!a.suite||a.suite.length>64||r?.suite!==a.suite
     ||!/^[a-f0-9]{40}$/.test(a.head??'')||r.head!==a.head
     ||!/^[a-f0-9]{64}$/.test(a.workspace_snapshot_id??'')||r.workspace_snapshot_id!==a.workspace_snapshot_id
@@ -2668,7 +2822,29 @@ function verifiedMcpTestResult(events,started,terminal) {
   const fingerprints=[fingerprintMcpMutationRequest('dev_run_tests',{suite:a.suite,workspace_id:started.workspace_id})];
   if(started.workspace_id==='dev_workspace_shared_repository_v1')fingerprints.push(fingerprintMcpMutationRequest('dev_run_tests',{suite:a.suite}));
   if(!fingerprints.includes(started.request_fingerprint_sha256))return null;
-  return {suite:r.suite,passed:r.passed,execution_ok:r.execution_ok,timed_out:r.timed_out,
+  let isolation;
+  if(started.project_scope){
+    const git=a.suite==="mcp_multi_project_git";
+    if((!git&&a.suite!=="mcp_multi_project_core")
+      ||![child,done,terminal].every(e=>e.project_scope&&canonicalJson(e.project_scope)===canonicalJson(started.project_scope))
+      ||done.parent_operation_id!==started.operation_id||r.verification_route!=="fixed_appcontainer"
+      ||r.isolation_mode!=="appcontainer"||r.workspace_writes!==false||r.cleanup_pending!==false
+      ||r.job_terminated!==true||typeof r.post_snapshot_verified!=="boolean"||typeof r.stdout_truncated!=="boolean"||typeof r.stderr_truncated!=="boolean"
+      ||!sha256Pattern.test(r.input_manifest_sha256??"")||r.input_file_count!==(git?57:64)
+      ||r.runner_mode!==(git?"fixed-multi-project-git":"fixed-multi-project-core")
+      ||r.execution_mode!==(git?"fixed_node_git":"fixed_node")||r.toolchain!==(git?"node+reviewed_git":"node")
+      ||(git?(!sha256Pattern.test(r.git_toolchain_manifest_sha256??"")
+        ||r.approved_git_toolchain_manifest_sha256!==r.git_toolchain_manifest_sha256)
+        :(r.git_toolchain_manifest_sha256!==undefined||r.approved_git_toolchain_manifest_sha256!==undefined))
+      ||!Number.isSafeInteger(r.duration_ms)||r.duration_ms<0
+      ||(r.execution_ok?(!Number.isSafeInteger(r.exit_code)||r.timed_out):r.exit_code!==null)
+      ||r.passed!==(r.execution_ok&&r.exit_code===0&&r.post_snapshot_verified&&!r.stdout_truncated&&!r.stderr_truncated))return null;
+    isolation={verification_route:r.verification_route,runner_mode:r.runner_mode,input_file_count:r.input_file_count,
+      input_manifest_sha256:r.input_manifest_sha256,exit_code:r.exit_code,duration_ms:r.duration_ms,
+      post_snapshot_verified:r.post_snapshot_verified,stdout_truncated:r.stdout_truncated,stderr_truncated:r.stderr_truncated,
+      ...(git?{git_toolchain_manifest_sha256:r.git_toolchain_manifest_sha256}:{})};
+  }
+  return {...isolation,suite:r.suite,passed:r.passed,execution_ok:r.execution_ok,timed_out:r.timed_out,
     head:r.head,workspace_snapshot_id:r.workspace_snapshot_id,
     verification_manifest_sha256:r.verification_manifest_sha256,
     verification_manifest_gate_result:r.verification_manifest_gate_result,
@@ -2710,8 +2886,11 @@ function verifiedMcpTestResult(events,started,terminal) {
     const state = ambiguous ? "recovery_required" : observedFailedRefresh ? "failed_observed" : noEffect ? "no_effect" : intended ? "completed"
       : terminal ? "recovery_required" : verification.active_operations.includes(started.operation_id) ? "active" : "dangling";
     const childResult = resolution ? null : state === "completed" ? verifiedMcpTestResult(verification.events, started, terminal)
-      : state === "no_effect" ? verifiedAppContainerFailureResult(verification.events, started, terminal) : null;
-    const originalResult = childResult ? {...observedTerminal.result,...childResult} : observedTerminal?.result ?? null;
+      : state === "no_effect" ? (started.project_scope&&started.tool_name==="dev_run_tests"
+        ?verifiedUndispatchedTest(verification.events,started,terminal)
+        :verifiedAppContainerFailureResult(verification.events, started, terminal)) : null;
+    const originalResult = started.project_scope && started.tool_name === "dev_run_tests" ? childResult
+      : childResult ? {...observedTerminal.result,...childResult} : observedTerminal?.result ?? null;
     return {
       operation_id: started.operation_id, operation_type: started.operation_type, tool_name: started.tool_name,
       workstream_id: started.workstream_id, workspace_id: started.workspace_id,
@@ -2757,11 +2936,11 @@ function verifiedMcpTestResult(events,started,terminal) {
         return completedAppContainerChild(child, terminal);
       };
       const dispatchEvidenceChanged = new Error("POWERSHELL_DISPATCH_EVIDENCE_CHANGED");
-      const recordFailure = async (noEffect, childWitness = false, testWitness = false) => {
+      const recordFailure = async (noEffect, childWitness = false) => {
         try {
           return await fail(admission.operation_id, {
             result: { outcome: noEffect ? "failed_no_effect" : "ambiguous_effect", reconciliation_required: !noEffect },
-            beforeAppend: (shell || testWitness) && noEffect ? snapshot => {
+            beforeAppend: shell && noEffect ? snapshot => {
               const children = childStarts(snapshot.events);
               if (childWitness ? !witnessedNoEffectChild(snapshot.events, children) : children.length !== 0) throw dispatchEvidenceChanged;
             } : undefined,
@@ -2795,10 +2974,6 @@ function verifiedMcpTestResult(events,started,terminal) {
             && !childStarts(verification.events).length);
           throw error;
         }
-        if (isScopedTestPreDispatchFailure(error, admission)) {
-          await recordFailure(childStarts(verification.events).length === 0, false, true);
-          throw error;
-        }
         if (checkpointFailure) {
           await recordCheckpointFailureHere(verification, error);
           throw error;
@@ -2825,14 +3000,13 @@ function verifiedMcpTestResult(events,started,terminal) {
         } else {
         const childWitness = shell && witnessedNoEffectChild(verification.events, children);
         const isolationRejected = children.length === 0 && isJournalIsolationFailure(value);
-        const testWitness = children.length === 0 && isScopedTestPreDispatchFailure(value, admission);
-        const noEffect = testWitness || isolationRejected || (shell ? childWitness || children.length === 0 && isPowerShellPreDispatchFailure(value, admission)
+        const noEffect = isolationRejected || (shell ? childWitness || children.length === 0 && isPowerShellPreDispatchFailure(value, admission)
           : (children.length === 0 && ["dev_create_file", "dev_apply_patch"].includes(context.tool_name))
           || (children.length === 0 && isWorkstreamPrewriteFailure(value, {tool_name: context.tool_name, operation_id: admission.operation_id}))
           || children.length > 0 && children.every((child) => verification.events.some((event) =>
           event.operation_id === child.operation_id && terminalStageSet.has(event.stage)
           && ["failed_no_effect", "no_effect_observed"].includes(event.result?.outcome))));
-        await recordFailure(noEffect, childWitness, testWitness);
+        await recordFailure(noEffect, childWitness);
         }
       } else {
         const verification = await verify();
@@ -2887,7 +3061,23 @@ function verifiedMcpTestResult(events,started,terminal) {
           candidate_validation_timed_out: payload.validation_report?.timed_out,
           candidate_validation_commit: payload.validation_report?.integration_commit,
         } : {};
-        await complete(admission.operation_id, {result:{outcome:"intended_effect_observed",...binding,...candidateBinding},
+        const checkpointBinding=projectAppendGuard&&checkpointFailure?{
+          checkpoint_id:payload.checkpoint_id,checkpoint_content_id:payload.checkpoint_content_id,
+          workspace_snapshot_id:payload.workspace_snapshot_id,manifest_identity:payload.manifest_identity,
+          provenance_operation_id:payload.provenance_operation_id
+        }:{};
+        if(projectAppendGuard&&checkpointFailure&&(
+          payload.workspace_id!==admittedEvent?.workspace_id||payload.workstream_id!==admittedEvent?.workstream_id
+          ||children[0].operation_id!==payload.provenance_operation_id
+          ||children[0].result?.workspace_snapshot_id!==payload.workspace_snapshot_id
+          ||!verification.events.some(e=>e.operation_id===children[0].operation_id&&e.stage==="operation_completed"
+            &&e.result?.manifest_identity===payload.manifest_identity&&e.result?.checkpoint_content_id===payload.checkpoint_content_id)
+          ||![payload.manifest_identity,payload.checkpoint_content_id,payload.workspace_snapshot_id]
+            .every(id=>typeof id==="string"&&sha256Pattern.test(id)))){
+          await fail(admission.operation_id,{result:{outcome:"ambiguous_effect",reconciliation_required:true}});
+          throw new Error("RECONCILIATION_RECOVERY_REQUIRED");
+        }
+        await complete(admission.operation_id, {result:{outcome:"intended_effect_observed",...binding,...candidateBinding,...checkpointBinding},
           links:lifecycle?[{relation:"produced",workstream_id:payload.workstream_id,workspace_id:payload.workspace_id}]
             :integrationPreparation?[{relation:"related_to",integration_candidate_id:payload.integration_candidate_id}]:[]});
       }
@@ -3502,7 +3692,9 @@ async function computeWorkspaceSnapshotAttempt(context, {
   racyWindowMs,
   allowMemoryFingerprintCache,
   afterArtifactCaptured,
+  scoped,
 }) {
+  const snapshotGit=scoped?.git ?? runSnapshotGit;
   const attemptStartedAt = performance.now();
   let gitHeadMs = 0;
   let gitStatusMs = 0;
@@ -3510,14 +3702,14 @@ async function computeWorkspaceSnapshotAttempt(context, {
   let rawStatus;
   try {
     const headStartedAt = performance.now();
-    head = (await runSnapshotGit(context.root, ["rev-parse", "--verify", "HEAD"])).trim().toLowerCase();
+    head = (await snapshotGit(context.root, ["rev-parse", "--verify", "HEAD"])).trim().toLowerCase();
     gitHeadMs = elapsedSnapshotMs(headStartedAt);
     const statusStartedAt = performance.now();
-    rawStatus = await runSnapshotGit(context.root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
+    rawStatus = await snapshotGit(context.root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
     gitStatusMs = elapsedSnapshotMs(statusStartedAt);
   } catch (error) {
     const fixtureHead = String(context.current_head ?? "").toLowerCase();
-    if (/^0{40}$/u.test(fixtureHead)) {
+    if (!scoped && /^0{40}$/u.test(fixtureHead)) {
       const payload = { head: fixtureHead, manifest: [] };
       return {
         raw_status: "",
@@ -3598,7 +3790,7 @@ async function computeWorkspaceSnapshotAttempt(context, {
   }
 
   const captureEntries = entries.filter((entry) => entry.state !== "deleted");
-  const fingerprintCache = await getSnapshotFingerprintCache(
+  const fingerprintCache = scoped ? null : await getSnapshotFingerprintCache(
     context.workspace_id,
     head,
     generation,
@@ -3961,6 +4153,88 @@ async function publishWorkspaceSnapshotToAuthority(context, snapshot, options, t
 }
 
 export async function computeWorkspaceSnapshot(context, options = {}) {
+  // Nonlegacy callers must use the explicitly bound host snapshot service.
+  if (context?.project_id !== undefined && context.project_id !== "writer_workbench")
+    throw Object.assign(new Error("PROJECT_SNAPSHOT_BINDING_REQUIRED"),{code:"PROJECT_SNAPSHOT_BINDING_REQUIRED"});
+  return computeWorkspaceSnapshotInternal(context,options);
+}
+
+// Host-only, explicit project capture. Reuse the legacy exact hash algorithm
+// without using the global mutation generation, parent authority, persistent
+// or memory cache, synthetic fixture fallback, or caller-selected root.
+// The caller must hold a separately admitted capture fence throughout.
+export function createProjectWorkspaceSnapshotService({graph,gitRunner,assertCaptureFence}={}) {
+  const project=graph?.project_id,repository=graph?.repository_id,revision=graph?.project_revision;
+  const trees=graph?.layout?.worktree_root,state=graph?.layout?.state_root;
+  const journal=graph?.services?.journal,workstream=graph?.services?.workstream;
+  const fail=code=>{throw Object.assign(new Error(code),{code});};
+  const absolute=p=>typeof p==="string"&&path.isAbsolute(p)&&path.resolve(p)===p;
+  const same=(a,b)=>absolute(a)&&absolute(b)&&(process.platform==="win32"?a.toLowerCase()===b.toLowerCase():a===b);
+  const keys=["project_id","repository_id","project_revision","workspace_id","workspace_revision","workstream_id"];
+  if(!/^nexa_project_[a-f0-9]{32}$/u.test(project??"")||!/^nexa_repository_[a-f0-9]{32}$/u.test(repository??"")
+    ||!Number.isSafeInteger(revision)||revision<1||![trees,state].every(absolute)
+    ||path.basename(trees)!==project||path.basename(state)!==project
+    ||!same(journal?.storageRoot,path.join(state,"journal"))||!same(graph.layout.journal_root,journal.storageRoot)
+    ||typeof journal.verify!=="function"||typeof journal.health?.observe!=="function"
+    ||workstream?.project_id!==project||workstream.repository_id!==repository||workstream.project_revision!==revision
+    ||typeof workstream.resolveExecutionContext!=="function"||typeof gitRunner!=="function"||typeof assertCaptureFence!=="function")
+    fail("PROJECT_SNAPSHOT_BINDING_REQUIRED");
+  async function capture(context) {
+    if(!context||Object.keys(context).sort().join(",")!==[...keys].sort().join(",")
+      ||context.project_id!==project||context.repository_id!==repository||context.project_revision!==revision
+      ||!/^dev_workspace_[a-f0-9]{24}$/u.test(context.workspace_id??"")
+      ||!/^dev_workstream_[0-9]{8}-[0-9]{6}_[a-f0-9]{12}$/u.test(context.workstream_id??"")
+      ||!Number.isSafeInteger(context.workspace_revision)||context.workspace_revision<1)
+      fail("PROJECT_SNAPSHOT_SCOPE_MISMATCH");
+    const c=Object.freeze({...context}),root=path.join(trees,c.workspace_id);
+    async function guard() {
+      if(await assertCaptureFence(c)!==true)fail("PROJECT_SNAPSHOT_FENCE_REQUIRED");
+      for(const dir of [trees,root]){
+        const info=await lstat(dir);
+        if(!info.isDirectory()||info.isSymbolicLink()||!same(await realpath(dir),dir))
+          fail("PROJECT_SNAPSHOT_SCOPE_MISMATCH");
+      }
+    }
+    await guard();
+    const live=await workstream.resolveExecutionContext({workspace_id:c.workspace_id},{mutation:false});
+    if(live?.workspace_id!==c.workspace_id||live.workstream_id!==c.workstream_id||!same(live.root,root)
+      ||live.workspace_type!=="isolated_worktree"||live.lifecycle_state!=="active"||live.healthy!==true
+      ||!gitSha1Pattern.test(live.current_head??"")||/^0{40}$/u.test(live.current_head))
+      fail("PROJECT_SNAPSHOT_SCOPE_MISMATCH");
+    async function readToken() {
+      await guard();
+      const health=await journal.health.observe(c),verified=await journal.verify();
+      if(health?.healthy!==true||health.effect_authorized!==false||!Array.isArray(verified?.events)
+        ||!Array.isArray(verified.active_operations)||verified.head?.latest_sequence!==health.latest_sequence
+        ||verified.head.latest_event_hash!==health.latest_event_hash)
+        fail("PROJECT_SNAPSHOT_JOURNAL_UNSTABLE");
+      const active=new Set(verified.active_operations);
+      const mutationCount=verified.events.filter(e=>e.workspace_id===c.workspace_id
+        &&e.stage==="operation_started"&&active.has(e.operation_id)&&eventRepresentsWorkspaceMutation(e)).length;
+      await guard();
+      return {generation:verified.head.latest_sequence,head_hash:verified.head.latest_event_hash,active_mutation_count:mutationCount};
+    }
+    async function git(cwd,args) {
+      if(!same(cwd,root)||!Array.isArray(args)||![
+        '["rev-parse","--verify","HEAD"]','["status","--porcelain=v1","-z","--untracked-files=all"]'
+      ].includes(JSON.stringify(args)))fail("PROJECT_SNAPSHOT_SCOPE_MISMATCH");
+      await guard();
+      const result=await gitRunner(Object.freeze([...args]),Object.freeze({cwd:root}));
+      if(typeof result?.stdout!=="string"||Buffer.byteLength(result.stdout,"utf8")>2*1024*1024
+        ||result.exit_code!==0||result.execution_ok===false||result.signal!=null||result.timed_out
+        ||result.truncated||result.stdout_truncated||result.stderr_truncated)
+        fail("PROJECT_SNAPSHOT_GIT_OBSERVATION_INVALID");
+      return result.stdout;
+    }
+    const snapshot=await computeWorkspaceSnapshotInternal({...live,...c},{},Object.freeze({readToken,git}));
+    await guard();
+    if(snapshot.head!==live.current_head)fail("PROJECT_SNAPSHOT_SOURCE_CHANGED");
+    return snapshot;
+  }
+  return Object.freeze({capture});
+}
+
+async function computeWorkspaceSnapshotInternal(context, options, scoped) {
   if (!context?.root || !workspaceIdPattern.test(context.workspace_id)) throw new Error("A resolved workspace execution context is required for snapshot identity.");
   if (!isObject(options)) throw new Error("Workspace snapshot options must be an object.");
   if (options.afterArtifactCapture !== undefined && typeof options.afterArtifactCapture !== "function") {
@@ -3992,7 +4266,9 @@ export async function computeWorkspaceSnapshot(context, options = {}) {
   if (context.workspace_type === "integration_worktree") {
     options = { ...options, allowParentSnapshotAuthority: false };
   }
-  const allowMemoryFingerprintCache = options.allowMemoryFingerprintCache !== false;
+  if (scoped) options={...options,workspaceSnapshotAuthorityClient:null,allowParentSnapshotAuthority:false};
+  const allowMemoryFingerprintCache = !scoped && options.allowMemoryFingerprintCache !== false;
+  const snapshotGit=scoped?.git ?? runSnapshotGit;
 
   const snapshotStartedAt = performance.now();
   const authorityAttempt = await tryReuseWorkspaceSnapshotFromAuthority(
@@ -4030,7 +4306,7 @@ export async function computeWorkspaceSnapshot(context, options = {}) {
   let lastConsistencyReason = "unknown";
 
   for (let attempt = 1; attempt <= DEV_WORKSPACE_SNAPSHOT_MAX_CONSISTENCY_ATTEMPTS; attempt += 1) {
-    const generationStart = defaultJournal.getMutationToken(context.workspace_id);
+    const generationStart = scoped ? await scoped.readToken() : defaultJournal.getMutationToken(context.workspace_id);
     if (generationStart.active_mutation_count > 0) {
       lastConsistencyReason = "active_mutation_at_start";
       if (attempt < DEV_WORKSPACE_SNAPSHOT_MAX_CONSISTENCY_ATTEMPTS) {
@@ -4049,6 +4325,7 @@ export async function computeWorkspaceSnapshot(context, options = {}) {
         racyWindowMs: fingerprintRacyWindowMs,
         allowMemoryFingerprintCache,
         afterArtifactCaptured: options.afterArtifactCaptured,
+        scoped,
       });
     } catch (error) {
       if (error?.code !== "WORKSPACE_SNAPSHOT_ARTIFACT_CHANGED") throw error;
@@ -4085,8 +4362,8 @@ export async function computeWorkspaceSnapshot(context, options = {}) {
     }
 
     const consistencyRecheckStartedAt = performance.now();
-    const recheckHead = (await runSnapshotGit(context.root, ["rev-parse", "--verify", "HEAD"])).trim().toLowerCase();
-    const recheckStatus = await runSnapshotGit(context.root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
+    const recheckHead = (await snapshotGit(context.root, ["rev-parse", "--verify", "HEAD"])).trim().toLowerCase();
+    const recheckStatus = await snapshotGit(context.root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
     timingTotals.consistency_recheck_ms += elapsedSnapshotMs(consistencyRecheckStartedAt);
 
     let artifactVersionsStable = true;
@@ -4106,16 +4383,17 @@ export async function computeWorkspaceSnapshot(context, options = {}) {
       artifactVersionsStable = versionRecheck.results.every(Boolean);
     }
 
-    const generationEnd = defaultJournal.getMutationToken(context.workspace_id);
+    const generationEnd = scoped ? await scoped.readToken() : defaultJournal.getMutationToken(context.workspace_id);
     let consistencyReason = null;
     if (generationEnd.active_mutation_count > 0) consistencyReason = "active_mutation_at_end";
-    else if (generationEnd.generation !== generationStart.generation) consistencyReason = "mutation_generation_changed";
+    else if (generationEnd.generation !== generationStart.generation
+      || (scoped && generationEnd.head_hash !== generationStart.head_hash)) consistencyReason = "mutation_generation_changed";
     else if (recheckHead !== attempted.snapshot.head) consistencyReason = "head_changed";
     else if (recheckStatus !== attempted.raw_status) consistencyReason = "status_changed";
     else if (!artifactVersionsStable) consistencyReason = "artifact_version_changed";
 
     if (consistencyReason === null) {
-      const fingerprintCachePublish = await publishSnapshotFingerprintCache(
+      const fingerprintCachePublish = scoped ? {memory:false,persistent:false} : await publishSnapshotFingerprintCache(
         context.workspace_id,
         attempted.snapshot.head,
         generationEnd.generation,

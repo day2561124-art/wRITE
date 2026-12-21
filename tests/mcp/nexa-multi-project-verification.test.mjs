@@ -19,8 +19,14 @@ const evidence=(suite,r,overrides={})=>verifyMultiProjectIsolationEvidence({suit
   ...(multiProjectVerificationProfile(suite).requires_reviewed_git?{approvedGitManifestSha256:gitPin}:{}),receipt:r,...overrides});
 test("two immutable fixed profiles with exact nonoverlapping entrypoints and unique sources",()=>{
   const c=multiProjectVerificationProfile(core),g=multiProjectVerificationProfile(git);
-  assert.equal(c.source_paths.length,9);assert.equal(g.source_paths.length,4);
-  assert.ok(g.source_paths.includes("server/src/nexa-appcontainer-pipe-drain.mjs"));
+  assert.equal(c.source_paths.length,64);assert.equal(g.source_paths.length,57);
+  for(const source of ["server/src/mcp-development-journal-tools.mjs",
+    "server/src/mcp-development-checkpoint-tools.mjs","server/src/pi-project-execution-binding.mjs",
+    "tests/mcp/nexa-project-file-transactions.test.mjs","tests/mcp/pi-project-execution-journal.test.mjs",
+    "tests/mcp/pi-project-reliable-execution.test.mjs"])assert.ok(c.source_paths.includes(source),source);
+  const lifecycleSources=["server/src/pi-production-execution-controller.mjs","server/src/mcp-development-journal-tools.mjs","server/src/mcp-development-workstream-tools.mjs","server/src/file-transactions.mjs","server/src/mcp-workstream-prewrite-failure.mjs","server/src/process-control.mjs","server/src/mcp-windows-lock-owner-diagnostics.mjs","server/src/project-paths.mjs","server/src/mcp-operation-reconciliation-context.mjs","server/src/nexa-appcontainer-pipe-drain.mjs"];
+  for(const p of [c,g]) for(const source of lifecycleSources) assert.ok(p.source_paths.includes(source),source);
+  assert.ok(g.source_paths.includes("server/src/nexa-project-service-factory.mjs"));
   for(const p of [c,g]){
     assert.equal(p.source_paths[0],p.entrypoint);assert.equal(new Set(p.source_paths).size,p.source_paths.length);
     assert.ok(Object.isFrozen(p));assert.ok(Object.isFrozen(p.source_paths));

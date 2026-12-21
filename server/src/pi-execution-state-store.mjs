@@ -77,7 +77,29 @@ function transitionAction(status) {
   return { ADMITTED: "operation_admitted", DECISION_REQUIRED: "decision_requested",
     FAILED: "operation_failed", CANCELLED: "operation_cancelled" }[status] ?? "phase_changed";
 }
-export function createPiExecutionHistoryValidator({minimumCacheEvents=64}={}) {
+export function createPiExecutionHistoryValidator({minimumCacheEvents=64,projectScope}={}) {
+ // Host-selected Journal namespace, never supplied by an MCP request. This
+ // is structural historical validation only: it grants no current access.
+ const scope=projectScope===undefined?undefined:Object.freeze({
+   project_id:projectScope?.project_id,repository_id:projectScope?.repository_id,
+   project_revision:projectScope?.project_revision});
+ if(scope&&(!/^nexa_project_[a-f0-9]{32}$/u.test(scope.project_id??"")
+   ||!/^nexa_repository_[a-f0-9]{32}$/u.test(scope.repository_id??"")
+   ||!Number.isSafeInteger(scope.project_revision)||scope.project_revision<1))fail("INVALID_PROJECT_HISTORY_SCOPE");
+ function historicalBinding(record) {
+   if(!scope)return undefined;
+   const c=record?.intent?.context;
+   if(record?.schema_version!==2||c?.project_id!==scope.project_id
+     ||c.repository_id!==scope.repository_id||!Number.isSafeInteger(c.project_revision)
+     ||c.project_revision<1||c.project_revision>scope.project_revision)fail("CORRUPT_STATE");
+   // Structural assumptions for replaying an immutable historical contract.
+   // This is NOT a live router result: never use for admission or dispatch.
+   return Object.freeze({project_id:c.project_id,repository_id:c.repository_id,
+     project_revision:c.project_revision,workspace_revision:c.workspace_revision,
+     workspace_id:c.workspace_id,workstream_id:c.workstream_id,
+     healthy:true,workspace_type:"isolated_worktree",lifecycle_state:"active",
+     state_namespace:scope.project_id,effect_authorized:false});
+ }
  let snapshot=null;
  return function validate(events) {
   let digests=null;
@@ -107,10 +129,11 @@ export function createPiExecutionHistoryValidator({minimumCacheEvents=64}={}) {
     }
   }
   for (const event of start===0?events:events.slice(start)) {
+    const historical=historicalBinding(event.execution_projection);
     if ([2, 3].includes(event.execution_projection?.schema_version)) {
       const raw = event.execution_projection;
       const prior = byOperation.get(raw.state?.operation_id)?.execution_projection;
-      const record = raw.schema_version === 3 ? validateShadowProjection(raw, prior) : validateReliableProjection(raw, prior);
+      const record = raw.schema_version === 3 ? validateShadowProjection(raw, prior) : validateReliableProjection(raw, prior, historical);
       const state = record.state;
       if (event.stage !== "operation_completed" || event.operation_type !== "pi_execution_projection"
         || event.workspace_id !== state.workspace_id || event.workstream_id !== state.workstream_id

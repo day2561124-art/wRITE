@@ -46,7 +46,15 @@ export async function admitPiLightweightRead({ tool, mutation, params, resolveWo
 
 // GPT supplies scope, exact actions and permissions. Only mechanical fields are
 // derived here; Pi receives the unchanged strict ExecutionIntent contract.
-export async function adaptAuthorizedPiRequest(source, { resolveWorkspace } = {}) {
+export async function adaptAuthorizedPiRequest(source, { resolveWorkspace, projectContext } = {}) {
+  if(projectContext!==undefined){
+    if(!projectContext||typeof projectContext.project_id!=="string"
+      ||!/^nexa_project_[a-f0-9]{32}$/u.test(projectContext.project_id)
+      ||!["autonomous_engineering","authorized_engineering"].includes(source?.request_kind)
+      ||projectContext.workspace_id!==source.workspace_id||Object.hasOwn(source,"command")
+      ||Object.hasOwn(source,"task_authorization_id"))fail("EXPLICIT_PROJECT_SCOPE_REQUIRED");
+    projectContext=Object.freeze({...projectContext});
+  }
   // Short-form autonomous mode is mechanically lowered into the same durable
   // Pi intent; no direct dispatch, elevation, or permission bypass is added.
   if (source?.request_kind === "autonomous_engineering") {
@@ -95,7 +103,7 @@ export async function adaptAuthorizedPiRequest(source, { resolveWorkspace } = {}
       requested_actions, permissions: inferred,
       completion_conditions: source.completion_conditions ?? [
         "Report exact step outcomes, exit codes and any pending review."],
-    }, { resolveWorkspace });
+    }, { resolveWorkspace, projectContext });
   }
   if (source?.request_kind !== "authorized_engineering") return createExecutionIntent(source);
   hashExecutionInput(source); // Existing bounded, accessor-free JSON validation.
@@ -129,7 +137,7 @@ export async function adaptAuthorizedPiRequest(source, { resolveWorkspace } = {}
   return createExecutionIntent({
     schema_version: 1, intent_id: source.intent_id, goal: source.goal,
     ...(source.task_authorization_id === undefined ? {} : { task_authorization_id: source.task_authorization_id }),
-    context: { project_id: "writer_workbench", workspace_id: context.workspace_id, workstream_id: context.workstream_id },
+    context: projectContext ?? { project_id: "writer_workbench", workspace_id: context.workspace_id, workstream_id: context.workstream_id },
     constraints: source.constraints, requested_actions: actions, permissions,
     mutation_plan: actions.filter(action => capabilityDefinition(action.capability).effect).map(action => ({
       step_id: action.step_id,
@@ -141,5 +149,5 @@ export async function adaptAuthorizedPiRequest(source, { resolveWorkspace } = {}
       [level, actions.filter(action => action.capability === "verification." + level).map(action => action.step_id)])),
     completion_conditions: source.completion_conditions,
     decision_boundaries: source.decision_boundaries === undefined ? [...REQUIRED_DECISION_BOUNDARIES] : source.decision_boundaries,
-  });
+  },projectContext===undefined?undefined:context);
 }

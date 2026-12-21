@@ -869,9 +869,12 @@ function bindBridge(entry) {
 }
 
 const readonlyRetryBudget = createReadonlyRetryBudget();
+const projectHostChildSpawner = (await import('./mcp-http-stdio-adapter.mjs')).takeNexaProjectChildSpawnerForHttp();
+if(projectHostChildSpawner&&!isDeveloperReloadAllowed())throw new Error('PROJECT_STARTUP_BINDING_UNVERIFIED');
 
 function createBridgeSession() {
   const session = createStdioSession({
+    ...(projectHostChildSpawner?{spawnProcess:projectHostChildSpawner}:{}),
     readonlyRetryBudget,
     preparedTurnBroker,
     workspaceSnapshotAuthority,

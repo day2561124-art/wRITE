@@ -77,7 +77,7 @@ async function observeInputManifest(root, paths) {
 // The enclosing dev_run_tests handler continues to own Journal admission,
 // snapshot provenance and durable completion.
 export async function runFixedIsolatedVerification({ suite, context, prepare = prepareAppContainerPowerShell,
-  multiProjectRelease } = {}) {
+  multiProjectRelease, withPrepared, authorizeLaunch, authorizePostRead } = {}) {
   // Multi-project modes remain opt-in by release-owned configuration. No
   // request data, workspace file or inherited PATH can grant this authority.
   if (isMultiProjectIsolatedSuite(suite)) {
@@ -97,30 +97,57 @@ export async function runFixedIsolatedVerification({ suite, context, prepare = p
       toolchain:p.toolchain,fixedMultiProjectCore:!jfix&&!git,fixedMultiProjectGit:!jfix&&git,
       fixedJfixCore:jfix&&!git,fixedJfixGit:jfix&&git,
       ...(git?{reviewedGit}: {})});
-    let observed;
+    // The scoped host admits a Journal effect only after all source and
+    // preparation checks. Cleanup covers refused admission and lost grants.
+    let closing,started=false,active=true;
+    const cleanup=()=>closing??=Promise.resolve().then(()=>prepared.cleanup());
     try {
       if(prepared.manifest?.input_manifest_sha256!==expectedManifest||
           prepared.manifest?.input_file_count!==p.sandbox_paths.length||
           (git&&prepared.manifest?.git_toolchain_manifest_sha256!==reviewedGit.approvedManifestSha256))
         reject("ISOLATED_VERIFICATION_INPUT_CHANGED");
-      observed=await prepared.run();
+      const claim=()=>{
+        if(started||!active)reject("ISOLATED_VERIFICATION_ALREADY_CLOSED");
+        started=true;
+      };
+      const prevented=async()=>{
+        await cleanup();
+        return Object.freeze({suite,launch_prevented:true,passed:false,cleanup_pending:false,
+          workspace_writes:false,input_manifest_sha256:expectedManifest});
+      };
+      const discard=()=>{claim();return prevented();};
+      const launch=async()=>{
+        claim();
+        if(authorizeLaunch&&await authorizeLaunch()!==true)return prevented();
+        const observed=await prepared.run();
+        await cleanup();
+        const evidence=verifyMultiProjectIsolationEvidence({suite,inputManifestSha256:expectedManifest,
+          ...(git?{approvedGitManifestSha256:reviewedGit.approvedManifestSha256}:{}),
+          receipt:{...observed,suite,cleanup_pending:false}});
+        // A revoked job still has a cleanup proof, but must never read
+        // the workspace again or turn missing evidence into a pass.
+        let verified;
+        if(authorizePostRead){
+          verified=await authorizePostRead()===true
+            &&await observeInputManifest(context.root,p.sandbox_paths).catch(()=>null)===expectedManifest;
+        }else if(await observeInputManifest(context.root,p.sandbox_paths)!==expectedManifest)
+          reject("ISOLATED_VERIFICATION_INPUT_CHANGED");
+        return {suite,execution_ok:observed.execution_ok===true,passed:evidence.process_passed&&verified!==false,
+          ...(authorizePostRead?{post_input_verified:verified}:{}),
+          exit_code:observed.exit_code,signal:null,timed_out:observed.timed_out===true,duration_ms:observed.duration_ms,
+          stdout:observed.stdout,stderr:observed.stderr,stdout_truncated:observed.stdout_truncated===true,
+          stderr_truncated:observed.stderr_truncated===true,isolation_mode:"appcontainer",
+          execution_mode:observed.execution_mode,runner_mode:p.runner_mode,toolchain:p.toolchain,
+          workspace_writes:false,input_manifest_sha256:expectedManifest,input_file_count:evidence.input_file_count,
+          ...(git?{git_toolchain_manifest_sha256:evidence.git_toolchain_manifest_sha256,
+            approved_git_toolchain_manifest_sha256:reviewedGit.approvedManifestSha256}:{}),
+          cleanup_pending:false,job_terminated:true};
+      };
+      return await (withPrepared?withPrepared(launch,discard):launch());
     } finally {
-      await prepared.cleanup();
+      active=false;
+      await cleanup();
     }
-    const evidence=verifyMultiProjectIsolationEvidence({suite,inputManifestSha256:expectedManifest,
-      ...(git?{approvedGitManifestSha256:reviewedGit.approvedManifestSha256}:{}),
-      receipt:{...observed,suite,cleanup_pending:false}});
-    if(await observeInputManifest(context.root,p.sandbox_paths)!==expectedManifest)
-      reject("ISOLATED_VERIFICATION_INPUT_CHANGED");
-    return {suite,execution_ok:observed.execution_ok===true,passed:evidence.process_passed,
-      exit_code:observed.exit_code,signal:null,timed_out:observed.timed_out===true,duration_ms:observed.duration_ms,
-      stdout:observed.stdout,stderr:observed.stderr,stdout_truncated:observed.stdout_truncated===true,
-      stderr_truncated:observed.stderr_truncated===true,isolation_mode:"appcontainer",
-      execution_mode:observed.execution_mode,runner_mode:p.runner_mode,toolchain:p.toolchain,
-      workspace_writes:false,input_manifest_sha256:expectedManifest,input_file_count:evidence.input_file_count,
-      ...(git?{git_toolchain_manifest_sha256:evidence.git_toolchain_manifest_sha256,
-        approved_git_toolchain_manifest_sha256:reviewedGit.approvedManifestSha256}:{}),
-      cleanup_pending:false,job_terminated:true};
   }
   const plan = fixedIsolatedVerificationPlan(suite, context);
   const expectedManifest = await observeInputManifest(context.root, plan.sandbox_paths);

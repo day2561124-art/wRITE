@@ -59,6 +59,23 @@ function validateWorkspace(c,p,owner,mutation) {
     workstream_state:c.workstream_state,healthy:true,mutation_allowed:c.mutation_allowed===true});
 }
 function sameBinding(a,b,fields) { return fields.every(k=>a[k]===b[k]); }
+const lifecycleContextFields=["project_id","repository_id","project_revision","workspace_revision","workspace_id","workstream_id"];
+const workstreamStates=new Set(["active","paused","blocked","completed","abandoned"]);
+async function readDurableLifecycle(services,p,owner) {
+  const store=services.workstreamLifecycle;
+  if(typeof store?.readLifecycle!=="function"||store.project_id!==p.project_id||
+     store.repository_id!==p.repository_id||store.project_revision!==p.revision)
+    fail("PROJECT_DURABLE_LIFECYCLE_REQUIRED");
+  const context=Object.freeze({project_id:p.project_id,repository_id:p.repository_id,project_revision:p.revision,
+    workspace_revision:owner.revision,workspace_id:owner.workspace_id,workstream_id:owner.workstream_id});
+  const observed=await store.readLifecycle(context);
+  if(!observed||!observed.context||Object.keys(observed.context).length!==lifecycleContextFields.length||
+     !sameBinding(observed.context,context,lifecycleContextFields)||!revision(observed.workstream_revision)||
+     !workstreamStates.has(observed.workstream_state)||observed.lifecycle_state!=="active")
+    fail("PROJECT_DURABLE_LIFECYCLE_MISMATCH");
+  return Object.freeze({workstream_revision:observed.workstream_revision,workstream_state:observed.workstream_state,
+    lifecycle_state:observed.lifecycle_state});
+}
 
 // Host-only read/preparation boundary. lookupWorkspace must be a trusted
 // globally unique ownership index, not a caller-supplied hint. getProjectServices
@@ -69,7 +86,7 @@ function sameBinding(a,b,fields) { return fields.every(k=>a[k]===b[k]); }
 export function createNexaProjectWorkspaceRouter({registry,lookupWorkspace,getProjectServices}={}) {
   if(typeof registry?.resolve!=="function" || typeof lookupWorkspace!=="function" ||
      typeof getProjectServices!=="function") fail("ROUTER_HOST_CONFIGURATION_REQUIRED");
-  async function resolve(request,{mutation=false}={}) {
+  async function resolveRoute(request,{mutation=false}={}) {
     const fields=new Set(["principal","project_id","repository_id","workspace_id","expected_project_revision","expected_workspace_revision"]);
     if(!request || typeof request!=="object" || Array.isArray(request) ||
        Object.keys(request).some(k=>!fields.has(k)) || typeof request.principal!=="string" || !request.principal ||
@@ -92,6 +109,8 @@ export function createNexaProjectWorkspaceRouter({registry,lookupWorkspace,getPr
     if(!services || services.project_id!==p.project_id || services.repository_id!==p.repository_id ||
        services.project_revision!==p.revision || !samePath(services.repository_root,p.root) ||
        typeof services.resolveExecutionContext!=="function") fail("PROJECT_SERVICE_SCOPE_MISMATCH");
+    const durable=p.project_id!==LEGACY_PROJECT?await readDurableLifecycle(services,p,owner):null;
+    if(durable&&mutation&&durable.workstream_state!=="active") fail("WORKSPACE_MUTATION_DENIED");
     const raw=await services.resolveExecutionContext({workspace_id:request.workspace_id},{mutation});
     let context;
     if(shared) {
@@ -104,6 +123,8 @@ export function createNexaProjectWorkspaceRouter({registry,lookupWorkspace,getPr
         git_dir:raw.git_dir,git_common_dir:raw.git_common_dir,lifecycle_state:"active",workstream_state:null,
         healthy:true,mutation_allowed:false});
     } else context=validateWorkspace(raw,p,owner,mutation);
+    if(durable&&(context.workstream_state!==durable.workstream_state||context.lifecycle_state!==durable.lifecycle_state))
+      fail("PROJECT_DURABLE_LIFECYCLE_MISMATCH");
     const latest=validateProject(await registry.resolve(registryRequest),request);
     if(!sameBinding(p,latest,["project_id","repository_id","revision","registry_revision","root","state_namespace","remote","branch","profile"]))
       fail("STALE_PROJECT_BINDING");
@@ -112,10 +133,36 @@ export function createNexaProjectWorkspaceRouter({registry,lookupWorkspace,getPr
       if(!sameBinding(owner,after,["workspace_id","project_id","repository_id","revision","root","workstream_id"]))
         fail("STALE_WORKSPACE_BINDING");
     }
-    return Object.freeze({...context,project_id:p.project_id,repository_id:p.repository_id,
+    if(durable) {
+      const final=await readDurableLifecycle(services,p,owner);
+      if(!sameBinding(durable,final,["workstream_revision","workstream_state","lifecycle_state"]))
+        fail("STALE_PROJECT_LIFECYCLE_BINDING");
+    }
+    const binding=Object.freeze({...context,project_id:p.project_id,repository_id:p.repository_id,
       project_revision:p.revision,registry_revision:p.registry_revision,workspace_revision:owner?.revision??null,
       repository_root:p.root,remote:p.remote,target_branch:p.branch,profile:p.profile,state_namespace:p.state_namespace,
       effect_authorized:false});
+    return Object.freeze({binding,graph:services});
   }
-  return Object.freeze({resolve});
+  // The internal dispatcher gets the graph selected in this same resolution.
+  // Public observations continue to return only their frozen binding.
+  async function resolve(request,options){return (await resolveRoute(request,options)).binding;}
+  // Called from the Journal admission guard after full routing. A second
+  // full route here would try to acquire the same physical append lock.
+  async function revalidateOwner(principal,route){
+    const {binding:b,graph}=route;
+    if(!b||b.project_id===LEGACY_PROJECT||!Object.isFrozen(b)||b.effect_authorized!==false
+      ||typeof principal!=="string"||!principal.trim())fail("PROJECT_SERVICE_SCOPE_MISMATCH");
+    const q={principal,project_id:b.project_id,repository_id:b.repository_id,expected_project_revision:b.project_revision};
+    const p=validateProject(await registry.resolve(q),q);
+    const owner=validateOwner(await lookupWorkspace(b.workspace_id),{...q,
+      workspace_id:b.workspace_id,expected_workspace_revision:b.workspace_revision});
+    if(!samePath(p.root,b.repository_root)||!samePath(owner.root,b.root)
+      ||owner.workstream_id!==b.workstream_id||p.remote!==b.remote||p.branch!==b.target_branch
+      ||p.profile!==b.profile||await getProjectServices(p)!==graph)fail("STALE_PROJECT_BINDING");
+    const durable=await readDurableLifecycle(graph,p,owner);
+    if(durable.workstream_state!=="active"||durable.lifecycle_state!=="active")fail("WORKSPACE_MUTATION_DENIED");
+    return true;
+  }
+  return Object.freeze({resolve,resolveRoute,revalidateOwner});
 }

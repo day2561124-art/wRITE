@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  createExecutionIntent, createOperationState, transitionOperation,
+  createExecutionIntent, createOperationState, validateOperationState, transitionOperation,
   classifyExecutionFailure, reconcileExecutionObservation, hashExecutionInput,
   REQUIRED_DECISION_BOUNDARIES,
 } from "../../server/src/pi-execution-contract.mjs";
@@ -211,4 +211,45 @@ test("reconciliation requires attributable physical evidence, not absence of a s
   for (const state of ["partial", "unknown"]) {
     assert.equal(reconcileExecutionObservation({ state, evidence_verified: true }).safe_to_retry, false);
   }
+});
+
+test("project-bound contracts require exact trusted routing context and preserve identity on resume", () => {
+  const legacy = fixture();
+  const context = { ...legacy.context, project_id: "nexa_project_" + "a".repeat(32),
+    repository_id: "nexa_repository_" + "b".repeat(32), project_revision: 2, workspace_revision: 3 };
+  const binding = { ...context, healthy: true, workspace_type: "isolated_worktree",
+    lifecycle_state: "active", state_namespace: context.project_id, effect_authorized: false };
+  const request = fixture({ context });
+  assert.throws(() => createExecutionIntent(request), /INVALID_EXECUTION_CONTEXT/);
+  const intent = createExecutionIntent(request, binding);
+  assert.deepEqual(intent.context, context);
+  const state = createOperationState(intent, { projectBinding: binding });
+  assert.throws(() => validateOperationState(state), /CORRUPT_STATE/);
+  for (const key of Object.keys(context)) assert.equal(state[key], context[key]);
+  const admitted = transitionOperation(state, "ADMITTED", state.updated_at, binding);
+  assert.equal(admitted.project_id, context.project_id);
+  assert.equal(admitted.repository_id, context.repository_id);
+  assert.equal(admitted.project_revision, context.project_revision);
+  assert.equal(admitted.workspace_revision, context.workspace_revision);
+  assert.throws(() => transitionOperation(admitted, "PREPARING", admitted.updated_at,
+    { ...binding, workspace_revision: 4 }), /CORRUPT_STATE/);
+  for (const [key, value] of Object.entries({
+    project_id: "nexa_project_" + "c".repeat(32), repository_id: "nexa_repository_" + "d".repeat(32),
+    project_revision: 5, workspace_revision: 4, workspace_id: "dev_workspace_" + "e".repeat(24),
+    workstream_id: "dev_workstream_20261003-073214_" + "f".repeat(12),
+    healthy: false, workspace_type: "shared", lifecycle_state: "removed", state_namespace: "writer_workbench",
+  })) {
+    assert.throws(() => createExecutionIntent(request, { ...binding, [key]: value }), /INVALID_EXECUTION_CONTEXT/);
+    assert.throws(() => validateOperationState(state, { ...binding, [key]: value }), /CORRUPT_STATE/);
+  }
+  const shared = { ...context, workspace_id: "dev_workspace_shared_repository_v1", workstream_id: null };
+  assert.throws(() => createExecutionIntent(fixture({ bootstrap: true, context: shared }), { ...binding, ...shared }),
+    /INVALID_EXECUTION_CONTEXT/);
+  assert.throws(() => createExecutionIntent(fixture({ context: { ...legacy.context, repository_id: context.repository_id } })));
+  assert.throws(() => createExecutionIntent(fixture({ ...request, projectBinding: binding })));
+  const legacyIntent = createExecutionIntent(legacy);
+  assert.throws(() => createExecutionIntent(legacy, binding), /INVALID_EXECUTION_CONTEXT/);
+  assert.throws(() => validateOperationState(createOperationState(legacyIntent), binding), /CORRUPT_STATE/);
+  assert.equal(hashExecutionInput(legacyIntent), hashExecutionInput(createExecutionIntent(legacy, { ...legacy.context })));
+  assert.ok(!Object.hasOwn(createOperationState(legacyIntent), "repository_id"));
 });

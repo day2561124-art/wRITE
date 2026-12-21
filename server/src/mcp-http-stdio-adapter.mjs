@@ -10,6 +10,66 @@ import {REQUEST_TRACE_PROTOCOL,REQUEST_TRACE_META_KEY,createTraceBuffer,publishT
 import { terminateProcessTree } from './process-control.mjs';
 import path from 'node:path';
 import { projectRoot, releaseRoot } from './project-paths.mjs';
+import { createHash } from 'node:crypto';
+import { lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+
+// Trusted local composition only. The HTTP request never selects a preload,
+// executable, digest, or launch function. Keep all existing child IPC options.
+function projectStartupDenied() {
+  throw Object.assign(new Error('PROJECT_STARTUP_BINDING_UNVERIFIED'), {code:'PROJECT_STARTUP_BINDING_UNVERIFIED'});
+}
+const equalStartupPath=(a,b)=>process.platform==='win32'?a.toLowerCase()===b.toLowerCase():a===b;
+export function createNexaProjectChildSpawner({modulePath,expectedSha256,spawnProcess=spawn}={}) {
+  if(typeof modulePath!=='string'||!path.isAbsolute(modulePath)||path.resolve(modulePath)!==modulePath
+    ||path.extname(modulePath)!=='.mjs'||typeof expectedSha256!=='string'||!/^[a-f0-9]{64}$/u.test(expectedSha256)
+    ||typeof spawnProcess!=='function')projectStartupDenied();
+  function verify() {
+    try {
+      const before=lstatSync(modulePath);
+      if(!before.isFile()||before.isSymbolicLink()||before.nlink!==1||before.size<1||before.size>256*1024
+        ||!equalStartupPath(realpathSync.native(modulePath),modulePath))projectStartupDenied();
+      const bytes=readFileSync(modulePath),after=lstatSync(modulePath);
+      if(!after.isFile()||after.isSymbolicLink()||after.nlink!==1||before.dev!==after.dev||before.ino!==after.ino
+        ||before.size!==after.size||before.mtimeMs!==after.mtimeMs||before.ctimeMs!==after.ctimeMs
+        ||bytes.length!==before.size||!equalStartupPath(realpathSync.native(modulePath),modulePath)
+        ||createHash('sha256').update(bytes).digest('hex')!==expectedSha256)projectStartupDenied();
+    }catch{projectStartupDenied();}
+  }
+  verify();
+  const preload=pathToFileURL(modulePath).href;
+  return Object.freeze((exe,args,options)=>{
+    if(exe!==process.execPath||!Array.isArray(args)||typeof args[0]!=='string'
+      ||path.basename(args[0])!=='mcp-server.mjs'||args.includes('--trusted-local-owner'))projectStartupDenied();
+    verify();
+    return spawnProcess(exe,['--import',preload,...args],options);
+  });
+}
+
+// A protected operator supplies the pin before importing the HTTP server.
+// Production has exactly one release-relative preload; no ambient discovery.
+let httpProjectChildSpawner=null,httpProjectChildSpawnerTaken=false;
+export function installNexaProjectChildSpawnerForHttp({expectedSha256}={}) {
+  if(httpProjectChildSpawnerTaken||httpProjectChildSpawner!==null||process.platform!=='win32'
+    ||process.env.MCP_TOOL_PROFILE!=='chatgpt_developer'
+    ||process.env.NEXA_MANAGED_PROJECT_ROOT===undefined)projectStartupDenied();
+  const pf=process.env.ProgramW6432??process.env.ProgramFiles;
+  if(typeof pf!=='string'||!path.isAbsolute(pf))projectStartupDenied();
+  const releases=path.join(pf,'NexaRuntimeV3','releases');
+  const rel=path.relative(releases,releaseRoot);
+  if(!/^[a-f0-9]{40}$/u.test(rel)||!equalStartupPath(realpathSync.native(releaseRoot),releaseRoot)
+    ||!equalStartupPath(realpathSync.native(releases),releases))projectStartupDenied();
+  httpProjectChildSpawner=createNexaProjectChildSpawner({
+    modulePath:path.join(releaseRoot,'server','src','nexa-project-host-startup.mjs'),expectedSha256
+  });
+}
+export function takeNexaProjectChildSpawnerForHttp() {
+  if(httpProjectChildSpawnerTaken)projectStartupDenied();
+  httpProjectChildSpawnerTaken=true;
+  const startup=httpProjectChildSpawner;
+  httpProjectChildSpawner=null;
+  return startup;
+}
 
 // Minimal stdio proxy: spawn a per-connection child process running mcp-server.mjs
 // and provide helpers to forward JSON-RPC messages via newline framing.

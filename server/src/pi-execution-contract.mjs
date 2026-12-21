@@ -72,6 +72,11 @@ export const CAPABILITY_DEFINITIONS = Object.freeze([
 ]);
 const capabilityMap = new Map(CAPABILITY_DEFINITIONS.map(x => [x.capability, x]));
 const workspacePattern = /^(?:dev_workspace_[a-f0-9]{24}|dev_workspace_shared_repository_v1)$/u;
+const projectPattern = /^nexa_project_[a-f0-9]{32}$/u;
+const repositoryPattern = /^nexa_repository_[a-f0-9]{32}$/u;
+const legacyProject = "writer_workbench";
+const contextKeys = ["project_id", "workstream_id", "workspace_id"];
+const projectBindingKeys = ["repository_id", "project_revision", "workspace_revision"];
 const workstreamPattern = /^dev_workstream_[0-9]{8}-[0-9]{6}_[a-f0-9]{12}$/u;
 const checkpointPattern = /^dev_checkpoint_[a-f0-9]{32}$/u;
 const sha256Pattern = /^[a-f0-9]{64}$/u;
@@ -248,13 +253,37 @@ function validateFailureRecovery(intent) {
   }
 }
 
-export function createExecutionIntent(input) {
+// The second argument is an internal, server-resolved router context, never a
+// request field or an authorization grant. Legacy callers retain their exact
+// v1 shape. The production ingress remains legacy-only until it supplies a
+// revalidated project binding and separately enforces effect authorization.
+function validateExecutionContext(context, bootstrap, binding, code) {
+  const legacy = context?.project_id === legacyProject;
+  fields(context, legacy ? contextKeys : [...contextKeys, ...projectBindingKeys]);
+  if (!workspacePattern.test(context.workspace_id)
+    || (!bootstrap && !workstreamPattern.test(context.workstream_id))) fail(code);
+  if (legacy) {
+    if (binding !== undefined && (!binding || contextKeys.some(key => binding[key] !== context[key]))) fail(code);
+    return;
+  }
+  if (bootstrap || typeof context.project_id !== "string" || !projectPattern.test(context.project_id)
+    || typeof context.repository_id !== "string" || !repositoryPattern.test(context.repository_id)
+    || typeof context.workspace_id !== "string" || !/^dev_workspace_[a-f0-9]{24}$/u.test(context.workspace_id)
+    || typeof context.workstream_id !== "string"
+    || !Number.isSafeInteger(context.project_revision) || context.project_revision < 1
+    || !Number.isSafeInteger(context.workspace_revision) || context.workspace_revision < 1
+    || binding?.healthy !== true || binding?.workspace_type !== "isolated_worktree"
+    || binding?.lifecycle_state !== "active" || binding?.state_namespace !== context.project_id
+    || [...contextKeys, ...projectBindingKeys].some(key => binding[key] !== context[key])) fail(code);
+}
+
+export function createExecutionIntent(input, projectBinding) {
   const intent = jsonCopy(input).value;
   fields(intent, ["schema_version", "intent_id", "goal", "context", "constraints", "requested_actions",
     "mutation_plan", "verification", "completion_conditions", "permissions", "decision_boundaries"], ["bootstrap", "task_authorization_id", "standing_authorization"]);
   if (intent.schema_version !== 1) fail("UNSUPPORTED_INTENT_VERSION");
   string(intent.intent_id, 128); string(intent.goal, 4096);
-  fields(intent.context, ["project_id", "workstream_id", "workspace_id"]);
+  if (!object(intent.context)) fail("INVALID_EXECUTION_CONTEXT");
   if(intent.bootstrap!==undefined && intent.bootstrap!==true) fail("INVALID_BOOTSTRAP_INTENT");
   const bootstrap=intent.bootstrap===true;
   if (intent.task_authorization_id !== undefined && (bootstrap || typeof intent.task_authorization_id !== "string"
@@ -270,8 +299,7 @@ export function createExecutionIntent(input) {
       || proof.principal.length > 512 || proof.principal.includes("\u0000")) fail("INVALID_STANDING_AUTHORIZATION");
   }
   if(bootstrap && (intent.context.workstream_id!==null || intent.context.workspace_id!=="dev_workspace_shared_repository_v1")) fail("INVALID_BOOTSTRAP_CONTEXT");
-  if (intent.context.project_id !== "writer_workbench" || (!bootstrap && !workstreamPattern.test(intent.context.workstream_id))
-    || !workspacePattern.test(intent.context.workspace_id)) fail("INVALID_EXECUTION_CONTEXT");
+  validateExecutionContext(intent.context, bootstrap, projectBinding, "INVALID_EXECUTION_CONTEXT");
   strings(intent.constraints); strings(intent.completion_conditions); strings(intent.decision_boundaries);
   if (!intent.completion_conditions.length || REQUIRED_DECISION_BOUNDARIES.some(x => !intent.decision_boundaries.includes(x))) fail("MISSING_DECISION_BOUNDARY");
   fields(intent.permissions, PERMISSIONS);
@@ -361,7 +389,7 @@ function timestamp(value) {
   return value;
 }
 export function createOperationState(input, options = {}) {
-  const intent = createExecutionIntent(input);
+  const intent = createExecutionIntent(input, options.projectBinding);
   const now = timestamp(options.timestamp ?? new Date().toISOString());
   const operationId = options.operation_id ?? "pi_operation_" + randomUUID().replaceAll("-", "");
   if (!/^pi_operation_[a-f0-9]{32}$/u.test(operationId)) fail("INVALID_PI_OPERATION");
@@ -379,17 +407,19 @@ export function createOperationState(input, options = {}) {
     created_at: now, updated_at: now, completed_at: null,
   });
 }
-export function validateOperationState(input) {
+export function validateOperationState(input, projectBinding) {
   const state = jsonCopy(input).value;
   fields(state, ["schema_version", "operation_id", "intent_id", "intent_hash", "parent_operation_id",
     "project_id", "workstream_id", "workspace_id", "status", "current_phase", "current_step",
     "completed_steps", "pending_steps", "tool_calls", "tool_results", "retry_count", "last_error",
-    "checkpoint", "resume_point", "idempotency_keys", "verification_state", "created_at", "updated_at", "completed_at"], ["bootstrap", "recovery"]);
+    "checkpoint", "resume_point", "idempotency_keys", "verification_state", "created_at", "updated_at", "completed_at"], ["bootstrap", "recovery", ...projectBindingKeys]);
   if (state.schema_version !== 1 || !/^pi_operation_[a-f0-9]{32}$/u.test(state.operation_id)
-    || !sha256Pattern.test(state.intent_hash) || state.project_id !== "writer_workbench"
-    || (state.bootstrap!==true && !workstreamPattern.test(state.workstream_id)) || !workspacePattern.test(state.workspace_id)
+    || !sha256Pattern.test(state.intent_hash)
     || (state.bootstrap!==undefined && (state.bootstrap!==true || state.workstream_id!==null || state.workspace_id!=="dev_workspace_shared_repository_v1"))
     || !OPERATION_STATUSES.includes(state.status) || state.current_phase !== state.status) fail("CORRUPT_STATE");
+  const context = Object.fromEntries([...contextKeys, ...projectBindingKeys]
+    .filter(key => Object.hasOwn(state, key)).map(key => [key, state[key]]));
+  validateExecutionContext(context, state.bootstrap === true, projectBinding, "CORRUPT_STATE");
   string(state.intent_id, 128);
   if (state.parent_operation_id !== null && !/^(?:pi|dev)_operation_[a-f0-9]{32}$/u.test(state.parent_operation_id)) fail("CORRUPT_STATE");
   strings(state.completed_steps); strings(state.pending_steps);
@@ -429,8 +459,8 @@ export function validateOperationState(input) {
     || Object.values(state.verification_state).some(x => !["passed", "not_requested"].includes(x)))) fail("INCOMPLETE_EXECUTION");
   return freeze(state);
 }
-export function transitionOperation(input, next, now = new Date().toISOString()) {
-  const state = jsonCopy(validateOperationState(input)).value;
+export function transitionOperation(input, next, now = new Date().toISOString(), projectBinding) {
+  const state = jsonCopy(validateOperationState(input, projectBinding)).value;
   if (!OPERATION_STATUSES.includes(state.status) || !OPERATION_STATUSES.includes(next)
     || terminal.has(state.status)) fail("INVALID_STATE_TRANSITION");
   timestamp(now);
@@ -444,7 +474,7 @@ export function transitionOperation(input, next, now = new Date().toISOString())
     allowed ||= next === state.resume_point?.phase || next === "DECISION_REQUIRED" || next === "RECONCILING";
   }
   if (!allowed) fail("INVALID_STATE_TRANSITION");
-  return validateOperationState({ ...state, status: next, current_phase: next, updated_at: now, completed_at: terminal.has(next) ? now : null });
+  return validateOperationState({ ...state, status: next, current_phase: next, updated_at: now, completed_at: terminal.has(next) ? now : null }, projectBinding);
 }
 export function classifyExecutionFailure({ code, mutation = false, execution_state = "unknown" } = {}) {
   if (code === "ALREADY_COMPLETED") return Object.freeze({ action: "return_stored_result", reason: code });

@@ -232,7 +232,10 @@ export async function prepareAppContainerPowerShell({ context, cwd, command, tim
     const compiler = path.join(windows, "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe");
     const compileRunner = () => exec(compiler, ["/nologo", "/target:exe", "/platform:x64", "/out:" + runner, runnerSource],
       { cwd: bootstrap, env, windowsHide: true, timeout: 30_000, maxBuffer: 65_536 });
-    if (runnerOptions.git) {
+    // Core also needs a traversable, independently owned job directory
+    // for native realpath. Never change ACLs on existing ancestors.
+    const shortRoot = runnerOptions.git || fixedMultiProjectCore;
+    if (shortRoot) {
       await compileRunner();
       const { randomUUID } = await import("node:crypto");
       const candidate = path.join(gitVolume, "nexa-pi-git-" + randomUUID().replaceAll("-", ""));
@@ -288,7 +291,7 @@ export async function prepareAppContainerPowerShell({ context, cwd, command, tim
       gitEvidence=Object.freeze({git_toolchain_manifest_sha256:staged.manifest_sha256,
         git_toolchain_version:staged.version,git_toolchain_file_count:staged.file_count});
     }
-    if (!runnerOptions.git) await compileRunner();
+    if (!shortRoot) await compileRunner();
   } catch (error) {
     await cleanup();
     throw error;

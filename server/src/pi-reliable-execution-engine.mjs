@@ -69,6 +69,9 @@ export function createPiReliableExecutionEngine({store,adapter,retryPolicy={max_
         await own({type:"reconciliation_completed",call_id:call.call_id,receipt:observed.receipt});
         return;
       }
+      if (observed.verdict === "verification_failed"&&record.intent.context.project_id!=="writer_workbench"
+        &&record.intent.requested_actions.some(a=>a.step_id===call.step_id&&a.capability==="verification.focused"))
+        return stop("TOOL_REPORTED_FAILURE","DECISION_REQUIRED",observed.receipt);
       if (observed.verdict === "recoverable_failure") return scheduleFailureRecovery(call.call_id, observed.receipt);
       if(observed.verdict==="not_started")return scheduleRetry("WORKER_INTERRUPTED",observed.receipt);
       if(observed.verdict==="active") {

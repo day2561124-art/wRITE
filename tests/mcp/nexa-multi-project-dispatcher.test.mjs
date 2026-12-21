@@ -8,7 +8,7 @@ const ctx={workspace_id:"dev_workspace_"+"1".repeat(24),workstream_id:"dev_works
 const facts=suite=>({suite,execution_ok:true,passed:true,exit_code:0,timed_out:false,
   isolation_mode:"appcontainer",execution_mode:suite===git?"fixed_node_git":"fixed_node",
   runner_mode:suite===git?"fixed-multi-project-git":"fixed-multi-project-core",
-  toolchain:suite===git?"node+reviewed_git":"node",input_manifest_sha256:pin,input_file_count:suite===git?4:9,
+  toolchain:suite===git?"node+reviewed_git":"node",input_manifest_sha256:pin,input_file_count:suite===git?57:64,
   job_terminated:true,cleanup_pending:false,workspace_writes:false,post_snapshot_verified:true,
   ...(suite===git?{git_toolchain_manifest_sha256:pin,approved_git_toolchain_manifest_sha256:pin}:{})});
 const build=(suiteResult,verificationRoute="fixed_appcontainer")=>buildDevelopmentVerificationManifest({
@@ -29,6 +29,8 @@ test("both fixed suites require actual isolated verification route",()=>{
   }
 });
 test("new manifest rejects wrong mode, source count, toolchain, cleanup or snapshot",()=>{
+  assert.equal(build({...facts(git),input_file_count:12}).passed,false);
+  assert.equal(build({...facts(core),input_file_count:17}).passed,false);
   for(const suite of [core,git])for(const bad of [{input_file_count:0},{runner_mode:"wrong"},
     {toolchain:"wrong"},{execution_mode:"wrong"},{post_snapshot_verified:false},
     {workspace_writes:true},{cleanup_pending:true},{job_terminated:false},{input_manifest_sha256:"bad"}]){

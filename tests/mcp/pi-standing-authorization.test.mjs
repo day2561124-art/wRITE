@@ -25,6 +25,191 @@ const source = (id, ws = first, overrides = {}) => ({ request_kind: "standing_en
   requested_actions: [{ step_id: "write", capability: "filesystem.write", input: { path: id + ".txt", content: "fixture" } }],
   ...overrides });
 
+test("project standing policy is selected by authenticated scope, pinned durably and revoked without fallback",async t=>{
+  const root=await mkdtemp(path.join(os.tmpdir(),"pi-scoped-policy-"));
+  t.after(()=>rm(root,{recursive:true,force:true,maxRetries:3}));
+  const project_id="nexa_project_"+"a".repeat(32),repository_id="nexa_repository_"+"b".repeat(32);
+  const target={...scope(first),workspace_revision:5};
+  const context={project_id,repository_id,project_revision:4,...target};
+  const spec={schema_version:3,project_id,repository_id,project_revision:4,principal,scopes:[target],
+    capabilities:["filesystem.read","filesystem.write"],expires_at_ms:900};
+  let current={...first,...context,state_namespace:project_id,effect_authorized:false},now=200;
+  const config={root,clock:()=>now,resolveWorkspace:()=>assert.fail("legacy fallback"),
+    resolveProjectWorkspace:async query=>{
+      assert.equal(query.principal,principal);
+      assert.deepEqual(query.context,context);
+      return current;
+    }};
+  const publisher=createPiStandingPolicyPublisher(config),reader=()=>createPiStandingAuthorizationReader(config);
+  const request={context,requested_actions:[{capability:"filesystem.write"}]};
+  const bind=(value=request,actor=principal)=>reader().bindIfApplicable(value,{authenticatedPrincipal:actor});
+  const denied={code:"PERMISSION_DENIED"};
+  await assert.rejects(bind(),denied);
+  for(const patch of [{scopes:[scope(first)]},{scopes:[target,target]},{project_id:"writer_workbench"},
+    {capabilities:["windows.service.ensure_running"]},{capabilities:["git.push"]},{capabilities:["git.commit"]},
+    {capabilities:["verification.focused"]},{capabilities:["verification.affected"]},{project_revision:0}]){
+    await assert.rejects(publisher.preview({...spec,...patch}),{code:"INVALID_STANDING_POLICY_PLAN"});
+  }
+  current.profile="mcp_multi_project_core";
+  const verification={...spec,capabilities:["verification.focused"]};
+  const selected=await publisher.preview(verification);
+  const grant=await publisher.issue(verification,selected.plan_sha256);
+  const verify=input=>bind({context,requested_actions:[{capability:"verification.focused",input}]});
+  const verifiedGrant=await verify({suite:current.profile});
+  await reader().authorize(verifiedGrant);
+  for(const input of [{},{suite:"mcp_multi_project_git"},{suite:current.profile,args:[]},{suite:"mcp"}])
+    await assert.rejects(verify(input),denied);
+  current.profile="node";
+  await assert.rejects(reader().authorize(verifiedGrant),denied);
+  await publisher.revoke(grant.policy_id);
+  const preview=await publisher.preview(spec);
+  assert.equal(preview.publication_performed,false);
+  await assert.rejects(publisher.issue(spec,"0".repeat(64)),{code:"STANDING_POLICY_APPROVAL_MISMATCH"});
+  const issued=await publisher.issue(spec,preview.plan_sha256);
+  await assert.rejects(publisher.issue(spec,preview.plan_sha256),{code:"STANDING_POLICY_SCOPE_ALREADY_APPROVED"});
+  const bound=await bind();
+  assert.equal(bound.standing_authorization.policy_id,issued.policy_id);
+  await reader().authorize(bound);
+  await assert.rejects(bind(bound),denied);
+  await assert.rejects(bind(request,"other"),denied);
+  await assert.rejects(bind({...request,requested_actions:[{capability:"git.commit"}]}),denied);
+  for(const drift of [{project_id:"nexa_project_"+"c".repeat(32)},{repository_id:"nexa_repository_"+"d".repeat(32)},
+    {project_revision:5},{workspace_revision:6},{workstream_id:second.workstream_id},{workspace_id:second.workspace_id}]){
+    await assert.rejects(bind({...request,context:{...context,...drift}}),denied);
+    await assert.rejects(reader().authorize({...bound,context:{...context,...drift}}),denied);
+  }
+  const {rename,rmdir}=await import("node:fs/promises");
+  const approved=path.join(root,issued.policy_id+".approved.json");
+  for(const target of [approved,root]){
+    const saved=target+".saved";
+    let moved=false;
+    const changed=createPiStandingAuthorizationReader({...config,resolveProjectWorkspace:async()=>{
+      await rename(target,saved);moved=true;
+      if(target===root)await mkdir(root);
+      return current;
+    }});
+    try{
+      await assert.rejects(changed.authorize(bound),denied);
+      assert.equal(moved,true);
+    }finally{
+      if(moved){
+        if(target===root)await rmdir(root);
+        await rename(saved,target);
+      }
+    }
+  }
+  const original=current;
+  for(const drift of [{workspace_revision:6},{project_revision:5},{workstream_state:"paused"},{repository_id:"invalid"}]){
+    current={...original,...drift};
+    await assert.rejects(reader().authorize(bound),denied);
+  }
+  // Exercise the host-selected grant on disk through a real project Journal.
+  current=original;
+  const {createPiProjectExecutionController}=await import("../../server/src/pi-project-execution-binding.mjs");
+  const {createNexaScopedProjectServiceFactory}=await import("../../server/src/nexa-project-service-factory.mjs");
+  const {createNexaProjectWorkspaceRouter}=await import("../../server/src/nexa-project-workspace-router.mjs");
+  const {createProjectWorkstreamRegistryCodec}=await import("../../server/src/mcp-development-workstream-tools.mjs");
+  const stateRoot=path.join(root,"state"),worktreeRoot=path.join(root,"trees"),repo=path.join(root,"repo");
+  const state=path.join(stateRoot,project_id),journal_root=path.join(state,"journal"),trees=path.join(worktreeRoot,project_id);
+  const {workspace_id,workstream_id}=context,workspaceRoot=path.join(trees,workspace_id);
+  const common=path.join(repo,".git"),gitDir=path.join(common,"worktrees",workspace_id);
+  const branch="dev-ws/"+workspace_id.slice("dev_workspace_".length),head="3".repeat(40);
+  for(const folder of [path.join(journal_root,"events"),workspaceRoot,gitDir])await mkdir(folder,{recursive:true});
+  await writeFile(path.join(journal_root,"head.json"),JSON.stringify({
+    schema_version:1,latest_sequence:0,latest_event_id:null,latest_event_hash:null}));
+  const registryPath=path.join(state,"workstreams.json"),time="2026-12-10T00:00:00.000Z";
+  const codec=createProjectWorkstreamRegistryCodec({binding:{project_id,repository_id,
+    project_revision:context.project_revision,repository_root:repo},layout:{
+    state_root:state,worktree_root:trees,workstream_registry:registryPath}});
+  const recordInfo={schema_version:1,workstream_id,revision:7,label:"fixture",purpose:"primary",
+    state:"active",mode:"isolated",base_head:head,created_at:time,updated_at:time,last_activity_at:time,
+    parent_workstream_id:null,depends_on:[],declared_scope:[],metadata:{},workspace_id,
+    workspace:{workspace_id,workstream_id,workspace_type:"isolated_worktree",state:"active",repository_root:".",
+      worktree_relative_path:codec.workspaceRelativePath(workspace_id),branch_name:branch,
+      base_head:head,created_at:time,updated_at:time,locked:true,lock_reason:"fixture",git_worktree_head:head,
+      revision:context.workspace_revision,last_error:null}};
+  await writeFile(registryPath,codec.encode({schema_version:1,revision:7,updated_at:time,workstreams:[recordInfo]}));
+  const factory=createNexaScopedProjectServiceFactory({stateRoot,worktreeRoot,authorizeJournalMutation:()=>true,
+    gitRunner:async args=>({exit_code:0,stdout:args[0]==="worktree"?
+      ["worktree "+workspaceRoot,"HEAD "+head,"branch refs/heads/"+branch,"locked fixture","",""].join("\0"):
+      ({"--show-toplevel":workspaceRoot,"--git-dir":gitDir,"--git-common-dir":common,"--verify":head,"--quiet":branch}[args[1]])+"\n"})});
+  const router=createNexaProjectWorkspaceRouter({getProjectServices:factory.getProjectServices,
+    registry:{resolve:async()=>({project_id,repository_id,revision:context.project_revision,registry_revision:4,
+      root:repo,state:"active",state_namespace:project_id,remote:"https://github.com/example/fixture.git",branch:"main",profile:"node"})},
+    lookupWorkspace:async()=>({project_id,repository_id,workspace_id,workstream_id,revision:5,root:workspaceRoot})});
+  const liveReader=()=>createPiStandingAuthorizationReader({...config,resolveProjectWorkspace:({principal,context:c})=>
+    router.resolve({principal,project_id,repository_id,workspace_id,expected_workspace_revision:c.workspace_revision,
+      expected_project_revision:c.project_revision},{mutation:true})});
+  let calls=0;
+  const controller=()=>createPiProjectExecutionController({router,standingAuthorization:liveReader(),
+    authorize:()=>true,callProjectTool:async()=>{calls++;return {ok:true};}});
+  const task={schema_version:1,intent_id:"standing-read",goal:"Read fixture",context,
+    requested_actions:[{step_id:"read",capability:"filesystem.read",input:{path:"sample.txt"},depends_on:[]}],
+    mutation_plan:[],constraints:["Fixture only"],verification:{focused:[],affected:[],full:[]},
+    completion_conditions:["Read fixture"],decision_boundaries:[...REQUIRED_DECISION_BOUNDARIES],
+    permissions:{read:true,workspace_create:false,write:false,tests:false,commit:false,integrate:false,push:false}};
+  const {createPiProjectMcpIngress}=await import("../../server/src/pi-project-execution-binding.mjs");
+  const disabled=createPiProjectMcpIngress();
+  const host=createPiProjectMcpIngress({router,authorize:()=>true,
+    readerFor:id=>{assert.equal(id,project_id);return liveReader();},
+    callProjectTool:async()=>{calls++;return {ok:true};}});
+  const compact={request_kind:"autonomous_engineering",context,intent_id:"compact-project-read",
+    goal:task.goal,requested_actions:task.requested_actions};
+  assert.equal(disabled.handles(task),true);
+  assert.equal(disabled.laneFor(JSON.stringify(compact)),"scoped-pi:"+project_id);
+  for(const candidate of [null,"{","{}","x".repeat(524289),JSON.stringify({context:{project_id}}),
+    JSON.stringify({context:{...context,project_revision:0}}),
+    JSON.stringify({context:{project_id:"writer_workbench",...scope(first)}})]){
+    assert.equal(disabled.laneFor(candidate),null);
+  }
+  assert.equal(disabled.handles({context:{project_id:"writer_workbench",...scope(first)}}),false);
+  assert.equal(disabled.handles({workspace_id:first.workspace_id}),false);
+  assert.equal(disabled.handles({context:{workspace_id:first.workspace_id}}),true);
+  assert.equal(disabled.handles({project_id}),true);
+  await assert.rejects(disabled.execute(compact,authentication),{code:"PROJECT_ROUTE_DISABLED"});
+  await assert.rejects(host.execute(compact,{...authentication,local:true}),denied);
+  for(const patch of [{context:{...context,workspace_revision:4}},{context:{...context,root}},
+    {standing_authorization:bound.standing_authorization},{workspace_id:context.workspace_id},
+    {command:"unapproved"},{task_authorization_id:"fake"},{request_kind:"reconcile_only"}]){
+    await assert.rejects(host.execute({...compact,...patch},authentication));
+  }
+  const dispatched=await host.execute(compact,authentication);
+  assert.equal(dispatched.state.status,"COMPLETED");
+  assert.deepEqual(dispatched.intent.context,context);
+  assert.deepEqual(dispatched.intent.standing_authorization,bound.standing_authorization);
+  const selector={context,operation_id:dispatched.state.operation_id};
+  assert.equal((await host.inspect(selector,authentication)).projection_hash,dispatched.projection_hash);
+  await assert.rejects(host.inspect(selector,{...authentication,principal:"other"}),denied);
+  await assert.rejects(disabled.inspect(selector,authentication),{code:"PROJECT_ROUTE_DISABLED"});
+  assert.equal(calls,1);
+  calls=0;
+  const run=()=>controller().execute(task,{authentication});
+  await assert.rejects(controller().execute({...task,standing_authorization:bound.standing_authorization},{authentication}));
+  const record=await run();
+  assert.equal(record.state.status,"COMPLETED");
+  assert.deepEqual(record.intent.standing_authorization,bound.standing_authorization);
+  const inspect=auth=>controller().inspect({context,operation_id:record.state.operation_id},{authentication:auth});
+  assert.equal((await inspect(authentication)).projection_hash,record.projection_hash);
+  await assert.rejects(inspect({...authentication,principal:"foreign"}),denied);
+  assert.equal((await run()).projection_hash,record.projection_hash);
+  assert.equal(calls,1);
+  current=original;now=900;
+  await assert.rejects(reader().authorize(bound),denied);
+  now=300;await publisher.revoke(issued.policy_id);
+  await assert.rejects(run(),denied);
+  await assert.rejects(inspect(authentication),denied);
+  assert.equal(calls,1);
+  await assert.rejects(bind(),denied);
+  await assert.rejects(reader().authorize(bound),denied);
+  const replacement=await publisher.issue(spec,preview.plan_sha256);
+  assert.notEqual(replacement.policy_id,issued.policy_id);
+  await assert.rejects(run());
+  await assert.rejects(inspect(authentication),denied);
+  assert.equal(calls,1);
+  await assert.rejects(reader().authorize(bound),denied);
+  assert.equal((await bind()).standing_authorization.policy_id,replacement.policy_id);
+});
+
 async function fixture(t) {
   const root = await mkdtemp(path.join(os.tmpdir(), "pi-standing-authority-"));
   t.after(() => rm(root, { recursive: true, force: true }));

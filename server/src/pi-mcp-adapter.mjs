@@ -17,14 +17,21 @@ const recognizedErrorCodes = new Set(["TRANSPORT_ERROR", "TEMPORARY_UNAVAILABLE"
   "PERMISSION_DENIED", "CORRUPT_STATE", "VALIDATION_FAILURE", "TEST_FAILURE",
   "GIT_SEMANTIC_CONFLICT", "ARCHITECTURE_CONFLICT", "IMPLEMENTATION_FAILURE"]);
 
-export function createMcpCapabilityAdapter({ callTool, resolveWorkspace } = {}) {
+export function createMcpCapabilityAdapter({ callTool, resolveWorkspace, projectBinding } = {}) {
+  const project = projectBinding === undefined ? undefined : Object.freeze({...projectBinding});
+  if (project && (!/^nexa_project_[a-f0-9]{32}$/u.test(project.project_id ?? "")
+    || project.effect_authorized !== false)) failure("INVALID_PROJECT_BINDING");
   // These bindings are host-only dependencies. They never appear in the intent contract.
   const registry = createCapabilityRegistry();
   const describe = (source, stepId, {binding=null}={}) => {
-    const intent = createExecutionIntent(source);
+    const intent = createExecutionIntent(source, project);
     const action = intent.requested_actions.find(x => x.step_id === stepId);
     if (!action) failure("UNREQUESTED_STEP");
     const definition = registry.resolve(action.capability);
+    if (project && (!["workspace", "provenance"].includes(definition.scope)
+      || definition.capability.startsWith("windows.")
+      || definition.capability === "workspace.powershell_isolated"))
+      failure("PROJECT_CAPABILITY_NOT_READY");
     if(binding && intent.bootstrap!==true) failure("UNEXPECTED_BOOTSTRAP_BINDING");
     const context=piBootstrapContext(binding,intent.context);
     const args = action.capability === "windows.service.ensure_running" ? {
@@ -69,7 +76,7 @@ export function createMcpCapabilityAdapter({ callTool, resolveWorkspace } = {}) 
     if (definition.scope === "provenance") args.workspace_id = context.workspace_id;
     return Object.freeze({
       step_id: stepId, capability: action.capability, tool: definition.tool,
-      ...(intent.bootstrap?{execution_context:context}:{}),
+      ...(intent.bootstrap||project?{execution_context:context}:{}),
       effect: definition.effect, permission: definition.permission,
       scope: definition.scope, depends_on: action.depends_on,
       idempotency_key: action.idempotency_key ?? null,
@@ -82,10 +89,11 @@ export function createMcpCapabilityAdapter({ callTool, resolveWorkspace } = {}) 
     registry,
     describe,
     async execute(source, stepId, { mode = "shadow" } = {}) {
-      const intent = createExecutionIntent(source);
+      const intent = createExecutionIntent(source, project);
       const step = describe(intent, stepId);
       if (!["shadow", "read_only"].includes(mode)) failure("ROUTE_NOT_ENABLED");
       if (mode === "shadow") return Object.freeze({ status: "PLANNED", step, model_requests: 0 });
+      if (project) failure("PROJECT_RELIABLE_ADAPTER_REQUIRED");
       if (step.effect) failure("MUTATION_NOT_ENABLED");
       // Cross-operation observations need journal identity binding in Phase B.
       if (step.scope !== "workspace") failure("CAPABILITY_READ_NOT_ENABLED");

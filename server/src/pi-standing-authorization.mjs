@@ -24,6 +24,12 @@ const ordinaryCapabilities = new Set([
   "workspace.create_checkpoint", "verification.focused", "verification.affected",
   "git.status", "git.commit",
 ]);
+// Do not issue a project grant for an effect the scoped host cannot admit.
+const scopedCapabilities = new Set([
+  "filesystem.read", "filesystem.list", "filesystem.write", "filesystem.patch",
+  "workspace.create_checkpoint", "git.status", "verification.focused",
+]);
+const fixedSuite = suite => suite === "mcp_multi_project_core" || suite === "mcp_multi_project_git";
 const exact = (value, keys) => value && typeof value === "object" && !Array.isArray(value)
   && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
 const principalValid = value => typeof value === "string" && value.trim().length > 0
@@ -37,6 +43,30 @@ function validScope(scope) {
     && typeof scope.workspace_id === "string" && workspacePattern.test(scope.workspace_id)
     && typeof scope.workstream_id === "string" && workstreamPattern.test(scope.workstream_id);
 }
+const positive=n=>Number.isSafeInteger(n)&&n>0;
+const scopedPolicy=plan=>plan.schema_version===3;
+function validScopedPlan(plan,common){
+  return plan?.schema_version===3&&exact(plan,[...common,"repository_id","project_revision","scopes"])
+    &&typeof plan.project_id==="string"&&/^nexa_project_[a-f0-9]{32}$/u.test(plan.project_id)
+    &&typeof plan.repository_id==="string"&&/^nexa_repository_[a-f0-9]{32}$/u.test(plan.repository_id)
+    &&positive(plan.project_revision)&&Array.isArray(plan.scopes)&&plan.scopes.length>0&&plan.scopes.length<=64
+    &&plan.scopes.every(s=>exact(s,["workspace_id","workstream_id","workspace_revision"])
+      &&validScope({workspace_id:s.workspace_id,workstream_id:s.workstream_id})&&positive(s.workspace_revision))
+    &&new Set(plan.scopes.map(s=>s.workspace_id)).size===plan.scopes.length;
+}
+function scopedContext(plan,{workspace_id,workstream_id,workspace_revision}){
+  return Object.freeze({project_id:plan.project_id,repository_id:plan.repository_id,
+    project_revision:plan.project_revision,workspace_id,workstream_id,workspace_revision});
+}
+async function resolveApprovedWorkspace(plan,scope,legacy,project){
+  if(!scopedPolicy(plan))return legacy({workspace_id:scope.workspace_id},{mutation:true});
+  if(typeof project!=="function")fail();
+  const context=scopedContext(plan,scope);
+  const actual=await project(Object.freeze({principal:plan.principal,context}),{mutation:true});
+  if(!actual||Object.keys(context).some(k=>actual[k]!==context[k])
+    ||actual.state_namespace!==context.project_id||actual.effect_authorized!==false)fail();
+  return actual;
+}
 function validPlan(plan) {
   const common = ["schema_version", "project_id", "principal", "capabilities", "expires_at_ms"];
   const validScopes = plan?.schema_version === 1 && exact(plan, [...common, "scopes"])
@@ -44,12 +74,13 @@ function validPlan(plan) {
     && plan.scopes.every(validScope) && new Set(plan.scopes.map(scopeKey)).size === plan.scopes.length;
   const validProject = plan?.schema_version === 2 && exact(plan, [...common, "scope"])
     && plan.scope === "project_bootstrap";
-  return (validScopes || validProject)
-    && plan.project_id === "writer_workbench" && principalValid(plan.principal)
+  return (((validScopes || validProject) && plan.project_id === "writer_workbench")
+    || validScopedPlan(plan,common)) && principalValid(plan.principal)
     && Array.isArray(plan.capabilities) && plan.capabilities.length > 0 && plan.capabilities.length <= 9
     && new Set(plan.capabilities).size === plan.capabilities.length
     && plan.capabilities.every(capability => typeof capability === "string"
       && ordinaryCapabilities.has(capability)
+      && (!scopedPolicy(plan) || scopedCapabilities.has(capability))
       && reviewEngineeringCapability(capability) === "standing_scope_candidate")
     && (plan.expires_at_ms === null || Number.isSafeInteger(plan.expires_at_ms));
 }
@@ -90,12 +121,17 @@ function policyProof(record) {
   };
 }
 function hasExactScope(plan, context) {
+  if(scopedPolicy(plan))return plan.scopes.some(scope=>{
+    const expected=scopedContext(plan,scope);
+    return exact(context,Object.keys(expected))&&Object.keys(expected).every(k=>context[k]===expected[k]);
+  });
   return plan.scopes.some(scope => scopeKey(scope) === scopeKey(context));
 }
 function hasBootstrapPolicy(record, workspace) {
   return workspace.bootstrap_policy_sha256 === hashExecutionInput(record);
 }
 function overlappingPolicy(record, plan, workspaceContexts) {
+  if(scopedPolicy(plan))return plan.scopes.some(scope=>hasExactScope(record.plan,scopedContext(plan,scope)));
   if (projectPolicy(plan)) return projectPolicy(record.plan);
   if (projectPolicy(record.plan)) return workspaceContexts.some(actual => hasBootstrapPolicy(record, actual));
   return plan.scopes.some(scope => hasExactScope(record.plan, scope));
@@ -144,9 +180,14 @@ async function publish(file, record) {
 // operator-owned ACL must be independently verified at installation.
 // No runtime method writes grants or derives permission from review results.
 // Only the separate operator publisher below creates approved records.
-export function createPiStandingAuthorizationReader({ root, resolveWorkspace, clock = Date.now } = {}) {
+export function createPiStandingAuthorizationReader({ root, resolveWorkspace, resolveProjectWorkspace, clock = Date.now } = {}) {
   if (typeof resolveWorkspace !== "function" || typeof clock !== "function") fail();
-  async function check(dir, record, intent, observedWorkspace) {
+  async function physicalRoot(dir){
+    const info=await lstat(dir,{bigint:true});
+    if(!info.isDirectory()||!info.ino||info.isSymbolicLink()||await realpath(root)!==dir)fail();
+    return String(info.dev)+":"+String(info.ino);
+  }
+  async function check(dir, record, intent, observedWorkspace,rootPin) {
     const now = clock();
     const proof = intent.standing_authorization;
     if (!proof || intent.bootstrap || intent.task_authorization_id !== undefined
@@ -159,27 +200,48 @@ export function createPiStandingAuthorizationReader({ root, resolveWorkspace, cl
     const context = intent.context;
     const appliesToProject = projectPolicy(record.plan);
     if ((!appliesToProject && !hasExactScope(record.plan, context)) || await revoked(dir, record.policy_id)) fail();
-    const actual = observedWorkspace ?? await resolveWorkspace({ workspace_id: context.workspace_id }, { mutation: true });
+    const actual = observedWorkspace ?? await resolveApprovedWorkspace(record.plan,context,resolveWorkspace,resolveProjectWorkspace);
+    if(scopedPolicy(record.plan)){
+      if(intent.requested_actions.some(action=>action.capability==="verification.focused"
+        &&(!exact(action.input,["suite"])||!fixedSuite(actual?.profile)||action.input.suite!==actual.profile)))fail();
+      if(!rootPin||await physicalRoot(dir)!==rootPin||!actual||actual.state_namespace!==context.project_id
+        ||actual.effect_authorized!==false||Object.keys(context).some(key=>actual[key]!==context[key])
+        ||hashExecutionInput(await readRecord(dir,record.policy_id))!==proof.policy_sha256
+        ||await physicalRoot(dir)!==rootPin)fail();
+    }
     if (!matchingContext(actual, context) || (appliesToProject && !hasBootstrapPolicy(record, actual))
       || await revoked(dir, record.policy_id) || !timeValid(record, clock())) fail();
   }
-  async function authorize(intent) {
+  async function verify(intent,observedWorkspace) {
     try {
+      hashExecutionInput(intent);
+      intent=structuredClone(intent);
       const dir = await directory(root);
+      const pin=intent.context?.project_id==="writer_workbench"?null:await physicalRoot(dir);
       const proof = intent.standing_authorization;
       if (!exact(proof, ["policy_id", "policy_sha256", "principal"])
         || typeof proof.policy_id !== "string" || !idPattern.test(proof.policy_id)
         || typeof proof.policy_sha256 !== "string" || !digestPattern.test(proof.policy_sha256)
         || !principalValid(proof.principal)) fail();
       const record = await readRecord(dir, proof.policy_id);
-      await check(dir, record, intent);
+      if(observedWorkspace&&!scopedPolicy(record.plan))fail();
+      await check(dir, record, intent,observedWorkspace,pin);
+      if(scopedPolicy(record.plan))return true;
     } catch { fail(); }
   }
+  const authorize=intent=>verify(intent);
+  // The project controller has already revalidated ownership and lifecycle.
+  // Do not recurse into Journal health while holding its append lock.
+  const checkAdmissionPolicy=async(intent,binding)=>{
+    if(!binding||!Object.isFrozen(binding))fail();
+    return verify(intent,binding);
+  };
   async function selectPolicy(intent, { authenticatedPrincipal } = {}, allowAbsent = false) {
     try {
       if (!principalValid(authenticatedPrincipal) || intent.standing_authorization !== undefined
         || intent.task_authorization_id !== undefined || intent.bootstrap) fail();
       const dir = await directory(root);
+      const pin=intent.context?.project_id==="writer_workbench"?null:await physicalRoot(dir);
       const files = await approvedFiles(dir);
       const matches = [];
       let scopePreviouslyApproved = false;
@@ -202,7 +264,7 @@ export function createPiStandingAuthorizationReader({ root, resolveWorkspace, cl
       // Only verified absence of any matching historical policy permits the
       // independent legacy binding route. Denial, expiry, revocation, corrupt
       // storage and insufficient capabilities never trigger that fallback.
-      if (allowAbsent && !scopePreviouslyApproved) {
+      if (allowAbsent && !scopePreviouslyApproved && intent.context?.project_id === "writer_workbench") {
         observedWorkspace ??= await resolveWorkspace({ workspace_id: intent.context.workspace_id }, { mutation: true });
         if (!matchingContext(observedWorkspace, intent.context) || observedWorkspace.bootstrap_policy_sha256 !== undefined) fail();
         return null;
@@ -210,7 +272,7 @@ export function createPiStandingAuthorizationReader({ root, resolveWorkspace, cl
       if (matches.length !== 1) fail();
       const record = matches[0];
       const bound = { ...intent, standing_authorization: policyProof(record) };
-      await check(dir, record, bound, observedWorkspace);
+      await check(dir, record, bound, observedWorkspace,pin);
       return bound;
     } catch { fail(); }
   }
@@ -233,12 +295,12 @@ export function createPiStandingAuthorizationReader({ root, resolveWorkspace, cl
   }
   const bind = (intent, options) => selectPolicy(intent, options);
   const bindIfApplicable = (intent, options) => selectPolicy(intent, options, true);
-  return Object.freeze({ bind, bindIfApplicable, authorize, selectForBootstrap });
+  return Object.freeze({ bind, bindIfApplicable, authorize, checkAdmissionPolicy, selectForBootstrap });
 }
 
 // Operator-only composition. This is deliberately not an MCP tool or a
 // dependency of the execution reader's bind/authorize methods.
-export function createPiStandingPolicyPublisher({ root, resolveWorkspace, clock = Date.now } = {}) {
+export function createPiStandingPolicyPublisher({ root, resolveWorkspace, resolveProjectWorkspace, clock = Date.now } = {}) {
   if (typeof resolveWorkspace !== "function" || typeof clock !== "function") fail();
   async function prepare(input) {
     hashExecutionInput(input);
@@ -248,7 +310,9 @@ export function createPiStandingPolicyPublisher({ root, resolveWorkspace, clock 
       || !validExpiry(plan.expires_at_ms, now)) fail("INVALID_STANDING_POLICY_PLAN");
     const workspaceContexts = [];
     for (const scope of plan.scopes ?? []) {
-      const actual = await resolveWorkspace({ workspace_id: scope.workspace_id }, { mutation: true });
+      const actual = await resolveApprovedWorkspace(plan,scope,resolveWorkspace,resolveProjectWorkspace);
+      if(scopedPolicy(plan)&&plan.capabilities.includes("verification.focused")&&!fixedSuite(actual?.profile))
+        fail("INVALID_STANDING_POLICY_PLAN");
       if (!matchingContext(actual, scope)) fail("STANDING_WORKSPACE_UNAVAILABLE");
       workspaceContexts.push(actual);
     }

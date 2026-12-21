@@ -1,7 +1,38 @@
 import assert from 'node:assert/strict';
 import {EventEmitter} from 'node:events';
 import fs from 'node:fs/promises';
-import {createStdioSession} from '../../server/src/mcp-http-stdio-adapter.mjs';
+import {createStdioSession,createNexaProjectChildSpawner,takeNexaProjectChildSpawnerForHttp,installNexaProjectChildSpawnerForHttp} from '../../server/src/mcp-http-stdio-adapter.mjs';
+import {tmpdir} from 'node:os';
+import path from 'node:path';
+import {createHash} from 'node:crypto';
+import {pathToFileURL} from 'node:url';
+
+// This is an injected launch-contract test, not a native project-host receipt.
+const startupRoot=await fs.mkdtemp(path.join(tmpdir(),'mp-start-'));
+try{
+  const modulePath=path.join(await fs.realpath(startupRoot),'startup.mjs');
+  const bytes=Buffer.from('export {};\n');
+  await fs.writeFile(modulePath,bytes,{flag:'wx'});
+  const expectedSha256=createHash('sha256').update(bytes).digest('hex');
+  const calls=[];
+  const options={windowsHide:true,stdio:['pipe','pipe','pipe','ipc']};
+  const args=['server/src/mcp-server.mjs','--pi-parent-inspection'];
+  const config={modulePath,expectedSha256,spawnProcess:(...values)=>{calls.push(values);return calls.length;}};
+  assert.throws(()=>createNexaProjectChildSpawner({...config,expectedSha256:'0'.repeat(64)}),{code:'PROJECT_STARTUP_BINDING_UNVERIFIED'});
+  const launch=createNexaProjectChildSpawner(config);
+  for(let n=1;n<=2;n++){
+    assert.equal(launch(process.execPath,args,options),n);
+    assert.deepEqual(calls[n-1],[process.execPath,['--import',pathToFileURL(modulePath).href,...args],options]);
+    assert.equal(calls[n-1][2],options);
+  }
+  assert.throws(()=>launch(process.execPath,[...args,'--trusted-local-owner'],options),{code:'PROJECT_STARTUP_BINDING_UNVERIFIED'});
+  await fs.writeFile(modulePath,'export const changed=true;\n');
+  assert.throws(()=>launch(process.execPath,args,options),{code:'PROJECT_STARTUP_BINDING_UNVERIFIED'});
+  assert.equal(calls.length,2);
+  assert.equal(takeNexaProjectChildSpawnerForHttp(),null);
+  assert.throws(()=>installNexaProjectChildSpawnerForHttp({expectedSha256}),{code:'PROJECT_STARTUP_BINDING_UNVERIFIED'});
+  assert.throws(()=>takeNexaProjectChildSpawnerForHttp(),{code:'PROJECT_STARTUP_BINDING_UNVERIFIED'});
+}finally{await fs.rm(startupRoot,{recursive:true,force:true,maxRetries:3});}
 
 // Event injection checks the generation-isolation contract. It is a unit test,
 // separate from the real Windows pipe tests; it is not a production receipt.

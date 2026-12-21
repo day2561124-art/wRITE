@@ -18,6 +18,7 @@ import {
   acquireProjectLock,
   commitFileTransaction,
   createTransactionId,
+  createProjectFileTransactions,
   releaseProjectLock,
 } from "./file-transactions.mjs";
 import {
@@ -253,6 +254,80 @@ async function assertSafeDestinationParent(targetPath, label, repositoryRoot = p
   return parentPath;
 }
 
+const legacyWriteDependencies=Object.freeze({
+  acquireProjectLock, releaseProjectLock, commitFileTransaction,
+  begin:beginDevJournalOperation, complete:completeDevJournalOperation,
+  fail:failDevJournalOperation, markDegraded:markDevJournalDegraded,
+  authorize:async()=>{},
+});
+const scopedWriteOptions=new WeakMap();
+const writeDependencies=options=>scopedWriteOptions.get(options)??legacyWriteDependencies;
+
+// Host-only dependency injection. This is not a production route or an
+// independent authority: the caller must supply the existing durable
+// operation/lifecycle authorization. Never take these bindings from MCP input.
+export function createProjectDevelopmentWriteTools({graph,projectBinding,projectRouter,authentication,authorizeDispatch}={}) {
+  const b=projectBinding&&Object.freeze({...projectBinding});
+  const journal=graph?.services?.journal;
+  const keys=["project_id","repository_id","project_revision","workspace_revision","workspace_id","workstream_id"];
+  const samePath=(a,c)=>typeof a==="string"&&typeof c==="string"&&(process.platform==="win32"?a.toLowerCase()===c.toLowerCase():a===c);
+  const fail=code=>{throw Object.assign(new Error(code),{code});};
+  if (!b || !/^nexa_project_[a-f0-9]{32}$/u.test(b.project_id??"")
+    || graph?.project_id!==b.project_id||graph.repository_id!==b.repository_id||graph.project_revision!==b.project_revision
+    || b.effect_authorized!==false||b.healthy!==true||b.workspace_type!=="isolated_worktree"
+    || b.lifecycle_state!=="active"||b.state_namespace!==b.project_id
+    || !Number.isSafeInteger(b.workspace_revision)||b.workspace_revision<1
+    || !/^dev_workspace_[a-f0-9]{24}$/u.test(b.workspace_id??"")
+    || !/^dev_workstream_[0-9]{8}-[0-9]{6}_[a-f0-9]{12}$/u.test(b.workstream_id??"")
+    || !samePath(journal?.storageRoot,graph.layout?.journal_root)
+    || ["begin","complete","fail","markDegraded"].some(k=>typeof journal?.[k]!=="function")
+    || typeof projectRouter?.resolve!=="function"||authentication?.ok!==true||authentication.local!==false
+    || typeof authentication.principal!=="string"||!authentication.principal.trim()
+    || typeof authorizeDispatch!=="function")
+    fail("PROJECT_WRITE_BINDING_REQUIRED");
+  const principal=authentication.principal,resolve=projectRouter.resolve.bind(projectRouter);
+  const context=Object.freeze(Object.fromEntries(keys.map(k=>[k,b[k]])));
+  const physicalJournal=Object.freeze({begin:journal.begin.bind(journal),complete:journal.complete.bind(journal),
+    fail:journal.fail.bind(journal),markDegraded:journal.markDegraded.bind(journal)});
+  // Validate the transaction roots at composition time, even before a request.
+  createProjectFileTransactions({graph,workspaceRoot:b.root});
+  function bind(tool,handler) {
+    return async input=>{
+      const request=structuredClone(input);
+      if (!request||request.workspace_id!==b.workspace_id) fail("PROJECT_WRITE_SCOPE_MISMATCH");
+      async function authorize() {
+        const live=await resolve({principal,project_id:b.project_id,repository_id:b.repository_id,
+          workspace_id:b.workspace_id,expected_project_revision:b.project_revision,expected_workspace_revision:b.workspace_revision},{mutation:true});
+        if(!live||keys.some(k=>live[k]!==b[k])||!samePath(live.root,b.root)
+          ||live.healthy!==true||live.workspace_type!=="isolated_worktree"
+          ||live.lifecycle_state!=="active"||live.workstream_state!=="active"
+          ||live.state_namespace!==b.project_id||live.effect_authorized!==false||live.mutation_allowed!==true)
+          fail("PROJECT_WRITE_SCOPE_MISMATCH");
+        if(await authorizeDispatch({tool,input:structuredClone(request),context})!==true)
+          fail("DISPATCH_AUTHORITY_REQUIRED");
+        return live;
+      }
+      const transactions=createProjectFileTransactions({graph,workspaceRoot:b.root,beforeEffect:authorize});
+      const options={workspaceContextResolver:authorize};
+      scopedWriteOptions.set(options,Object.freeze({
+        ...physicalJournal,...transactions,authorize,
+        async begin(value){await authorize();return physicalJournal.begin(value,context);},
+        complete:(id,value)=>physicalJournal.complete(id,value,context),
+        fail:(id,value)=>physicalJournal.fail(id,value,context),
+        markDegraded:(reason,id)=>physicalJournal.markDegraded(reason,id,context),
+      }));
+      return handler(request,options);
+    };
+  }
+  return Object.freeze({
+    dev_apply_patch:bind("dev_apply_patch",dev_apply_patch),
+    dev_delete_file:bind("dev_delete_file",dev_delete_file),
+    dev_create_file:bind("dev_create_file",dev_create_file),
+    dev_create_directory:bind("dev_create_directory",dev_create_directory),
+    dev_move_path:bind("dev_move_path",dev_move_path),
+  });
+}
+
 async function resolveMutationContext(
   input,
   { workspaceContextResolver = resolveDevWorkspaceExecutionContext } = {},
@@ -270,13 +345,14 @@ function attachMutationContext(result, context) {
   };
 }
 
-async function withDevelopmentWriteLock(toolName, operation) {
+async function withDevelopmentWriteLock(toolName, operation, dependencies = legacyWriteDependencies) {
   const transactionId = createTransactionId();
-  const lockHandle = await acquireProjectLock(transactionId);
+  const lockHandle = await dependencies.acquireProjectLock(transactionId);
   try {
-    return await operation({ transactionId });
+    const execute=async()=>{await dependencies.authorize();return operation({transactionId});};
+    return await (dependencies.runWithProjectLock?dependencies.runWithProjectLock(lockHandle,execute):execute());
   } finally {
-    await releaseProjectLock(lockHandle);
+    await dependencies.releaseProjectLock(lockHandle);
   }
 }
 
@@ -335,6 +411,7 @@ function validateInput(input) {
 
 export async function dev_apply_patch(input = {}, options = {}) {
   validateInput(input);
+  const dependencies = writeDependencies(options);
   const context = await resolveMutationContext(input, options);
   const filePath = resolveDevelopmentPatchPath(input.path, "path", context.root);
   await assertExistingPatchFile(filePath, "path", context.root);
@@ -346,7 +423,7 @@ export async function dev_apply_patch(input = {}, options = {}) {
   let journalOperation = null;
 
   try {
-    await commitFileTransaction("dev-apply-patch", [
+    await dependencies.commitFileTransaction("dev-apply-patch", [
     {
       type: "write",
       filePath,
@@ -401,7 +478,7 @@ export async function dev_apply_patch(input = {}, options = {}) {
           throw new Error("newText must produce an actual file change.");
         }
 
-        journalOperation = await beginDevJournalOperation({
+        journalOperation = await dependencies.begin({
           operation_type: "filesystem_patch",
           tool_name: "dev_apply_patch",
           workstream_id: context.workstream_id,
@@ -438,7 +515,7 @@ export async function dev_apply_patch(input = {}, options = {}) {
         const observed = await captureDevArtifactState(context.root, result.path);
         const matchesBefore = observed.exists === true && observed.sha256 === result.before_sha256 && observed.bytes === result.before_bytes;
         const matchesExpected = observed.exists === true && observed.sha256 === result.after_sha256 && observed.bytes === result.after_bytes;
-        await failDevJournalOperation(journalOperation.operation_id, {
+        await dependencies.fail(journalOperation.operation_id, {
           targets: [{
             path: result.path,
             role: "modified_file",
@@ -453,7 +530,7 @@ export async function dev_apply_patch(input = {}, options = {}) {
           },
         });
       } catch (journalError) {
-        await markDevJournalDegraded(`dev_apply_patch failure terminal append failed: ${journalError.message}`, journalOperation?.operation_id);
+        await dependencies.markDegraded(`dev_apply_patch failure terminal append failed: ${journalError.message}`, journalOperation?.operation_id);
       }
     }
     throw error;
@@ -463,7 +540,7 @@ export async function dev_apply_patch(input = {}, options = {}) {
     throw new Error("dev_apply_patch completed without a patch/journal result.");
   }
   try {
-    await completeDevJournalOperation(journalOperation.operation_id, {
+    await dependencies.complete(journalOperation.operation_id, {
       targets: [{
         path: result.path,
         role: "modified_file",
@@ -474,7 +551,7 @@ export async function dev_apply_patch(input = {}, options = {}) {
       result: { changed: true, after_sha256: result.after_sha256 },
     });
   } catch (error) {
-    await markDevJournalDegraded(`dev_apply_patch terminal append failed: ${error.message}`, journalOperation?.operation_id);
+    await dependencies.markDegraded(`dev_apply_patch terminal append failed: ${error.message}`, journalOperation?.operation_id);
     throw new Error(`dev_apply_patch effect completed but provenance terminal append failed: ${error.message}`);
   }
   return attachMutationContext({ ...result, operation_id: journalOperation.operation_id }, context);
@@ -498,6 +575,7 @@ function validateDeleteInput(input) {
 
 export async function dev_delete_file(input = {}, options = {}) {
   validateDeleteInput(input);
+  const dependencies = writeDependencies(options);
   const context = await resolveMutationContext(input, options);
   const filePath = resolveDevelopmentPatchPath(input.path, "path", context.root);
   const info = await assertExistingPatchFile(filePath, "path", context.root);
@@ -512,7 +590,7 @@ export async function dev_delete_file(input = {}, options = {}) {
   let journalOperation = null;
 
   try {
-    await commitFileTransaction("dev-delete-file", [
+    await dependencies.commitFileTransaction("dev-delete-file", [
     {
       type: "delete",
       filePath,
@@ -536,7 +614,7 @@ export async function dev_delete_file(input = {}, options = {}) {
             `expectedSha256 mismatch: current file sha256 is ${beforeSha256}.`,
           );
         }
-        journalOperation = await beginDevJournalOperation({
+        journalOperation = await dependencies.begin({
           operation_type: "filesystem_delete",
           tool_name: "dev_delete_file",
           workstream_id: context.workstream_id,
@@ -571,7 +649,7 @@ export async function dev_delete_file(input = {}, options = {}) {
         const observed = await captureDevArtifactState(context.root, result.path);
         const matchesBefore = observed.exists === true && observed.sha256 === result.before_sha256 && observed.bytes === result.before_bytes;
         const matchesExpected = observed.exists === false;
-        await failDevJournalOperation(journalOperation.operation_id, {
+        await dependencies.fail(journalOperation.operation_id, {
           targets: [{
             path: result.path,
             role: "deleted_file",
@@ -586,7 +664,7 @@ export async function dev_delete_file(input = {}, options = {}) {
           },
         });
       } catch (journalError) {
-        await markDevJournalDegraded(`dev_delete_file failure terminal append failed: ${journalError.message}`, journalOperation?.operation_id);
+        await dependencies.markDegraded(`dev_delete_file failure terminal append failed: ${journalError.message}`, journalOperation?.operation_id);
       }
     }
     throw error;
@@ -596,7 +674,7 @@ export async function dev_delete_file(input = {}, options = {}) {
     throw new Error("dev_delete_file completed without a deletion/journal result.");
   }
   try {
-    await completeDevJournalOperation(journalOperation.operation_id, {
+    await dependencies.complete(journalOperation.operation_id, {
       targets: [{
         path: result.path,
         role: "deleted_file",
@@ -607,7 +685,7 @@ export async function dev_delete_file(input = {}, options = {}) {
       result: { deleted: true },
     });
   } catch (error) {
-    await markDevJournalDegraded(`dev_delete_file terminal append failed: ${error.message}`, journalOperation?.operation_id);
+    await dependencies.markDegraded(`dev_delete_file terminal append failed: ${error.message}`, journalOperation?.operation_id);
     throw new Error(`dev_delete_file effect completed but provenance terminal append failed: ${error.message}`);
   }
   return attachMutationContext({ ...result, operation_id: journalOperation.operation_id }, context);
@@ -644,6 +722,7 @@ function encodeCreateFileContent(content) {
 
 export async function dev_create_file(input = {}, options = {}) {
   validateCreateFileInput(input);
+  const dependencies = writeDependencies(options);
   const context = await resolveMutationContext(input, options);
   const filePath = resolveDevelopmentPatchPath(input.path, "path", context.root);
   if (!isSupportedTextPath(filePath)) {
@@ -656,7 +735,7 @@ export async function dev_create_file(input = {}, options = {}) {
     await assertMissingDevelopmentPath(filePath, "path");
     const relativePath = normalizeDevelopmentPath(context.root, filePath);
     const expectedSha256 = sha256(content);
-    const journalOperation = await beginDevJournalOperation({
+    const journalOperation = await dependencies.begin({
       operation_type: "filesystem_create",
       tool_name: "dev_create_file",
       workstream_id: context.workstream_id,
@@ -684,6 +763,7 @@ export async function dev_create_file(input = {}, options = {}) {
       await handle.close();
       handle = null;
 
+      await dependencies.authorize();
       await link(tempPath, filePath);
       targetLinked = true;
       await unlink(tempPath);
@@ -710,7 +790,7 @@ export async function dev_create_file(input = {}, options = {}) {
     }
     const observedSha256 = sha256(verified);
     try {
-      await completeDevJournalOperation(journalOperation.operation_id, {
+      await dependencies.complete(journalOperation.operation_id, {
         targets: [{
           path: relativePath,
           role: "created_file",
@@ -721,7 +801,7 @@ export async function dev_create_file(input = {}, options = {}) {
         result: { created: true, after_sha256: observedSha256 },
       });
     } catch (error) {
-      await markDevJournalDegraded(`dev_create_file terminal append failed: ${error.message}`, journalOperation?.operation_id);
+      await dependencies.markDegraded(`dev_create_file terminal append failed: ${error.message}`, journalOperation?.operation_id);
       const provenanceError = new Error(`dev_create_file effect completed but provenance terminal append failed: ${error.message}`);
       provenanceError.code = "JOURNAL_TERMINAL_APPEND_FAILED";
       throw provenanceError;
@@ -739,7 +819,7 @@ export async function dev_create_file(input = {}, options = {}) {
       if (error?.code === "JOURNAL_TERMINAL_APPEND_FAILED") throw error;
       const observed = await captureDevArtifactState(context.root, relativePath).catch(() => null);
       try {
-        await failDevJournalOperation(journalOperation.operation_id, {
+        await dependencies.fail(journalOperation.operation_id, {
           targets: [{
             path: relativePath,
             role: "created_file",
@@ -754,12 +834,12 @@ export async function dev_create_file(input = {}, options = {}) {
           },
         });
       } catch (journalError) {
-        await markDevJournalDegraded(`dev_create_file failure terminal append failed: ${journalError.message}`, journalOperation?.operation_id);
+        await dependencies.markDegraded(`dev_create_file failure terminal append failed: ${journalError.message}`, journalOperation?.operation_id);
         throw new Error(`dev_create_file failed and provenance terminal append failed: ${journalError.message}`);
       }
       throw error;
     }
-  });
+  }, dependencies);
   return attachMutationContext(result, context);
 }
 
@@ -774,6 +854,7 @@ function validateCreateDirectoryInput(input) {
 
 export async function dev_create_directory(input = {}, options = {}) {
   validateCreateDirectoryInput(input);
+  const dependencies = writeDependencies(options);
   const context = await resolveMutationContext(input, options);
   const directoryPath = resolveDevelopmentPatchPath(input.path, "path", context.root);
 
@@ -781,7 +862,7 @@ export async function dev_create_directory(input = {}, options = {}) {
     await assertSafeDestinationParent(directoryPath, "path", context.root);
     await assertMissingDevelopmentPath(directoryPath, "path");
     const relativePath = normalizeDevelopmentPath(context.root, directoryPath);
-    const journalOperation = await beginDevJournalOperation({
+    const journalOperation = await dependencies.begin({
       operation_type: "filesystem_directory_create",
       tool_name: "dev_create_directory",
       workstream_id: context.workstream_id,
@@ -796,6 +877,7 @@ export async function dev_create_directory(input = {}, options = {}) {
     });
     try {
     try {
+      await dependencies.authorize();
       await mkdir(directoryPath, { recursive: false });
     } catch (error) {
       if (error.code === "EEXIST") {
@@ -808,7 +890,7 @@ export async function dev_create_directory(input = {}, options = {}) {
       throw new Error("created path is not a directory.");
     }
     try {
-      await completeDevJournalOperation(journalOperation.operation_id, {
+      await dependencies.complete(journalOperation.operation_id, {
         targets: [{
           path: relativePath,
           role: "created_directory",
@@ -819,7 +901,7 @@ export async function dev_create_directory(input = {}, options = {}) {
         result: { created: true, artifact_type: "directory" },
       });
     } catch (error) {
-      await markDevJournalDegraded(`dev_create_directory terminal append failed: ${error.message}`, journalOperation?.operation_id);
+      await dependencies.markDegraded(`dev_create_directory terminal append failed: ${error.message}`, journalOperation?.operation_id);
       const provenanceError = new Error(`dev_create_directory effect completed but provenance terminal append failed: ${error.message}`);
       provenanceError.code = "JOURNAL_TERMINAL_APPEND_FAILED";
       throw provenanceError;
@@ -836,7 +918,7 @@ export async function dev_create_directory(input = {}, options = {}) {
       if (error?.code === "JOURNAL_TERMINAL_APPEND_FAILED") throw error;
       const observed = await captureDevArtifactState(context.root, relativePath).catch(() => null);
       try {
-        await failDevJournalOperation(journalOperation.operation_id, {
+        await dependencies.fail(journalOperation.operation_id, {
           targets: [{
             path: relativePath,
             role: "created_directory",
@@ -851,12 +933,12 @@ export async function dev_create_directory(input = {}, options = {}) {
           },
         });
       } catch (journalError) {
-        await markDevJournalDegraded(`dev_create_directory failure terminal append failed: ${journalError.message}`, journalOperation?.operation_id);
+        await dependencies.markDegraded(`dev_create_directory failure terminal append failed: ${journalError.message}`, journalOperation?.operation_id);
         throw new Error(`dev_create_directory failed and provenance terminal append failed: ${journalError.message}`);
       }
       throw error;
     }
-  });
+  }, dependencies);
   return attachMutationContext(result, context);
 }
 
@@ -906,6 +988,7 @@ async function assertExistingMoveFile(filePath, label, repositoryRoot = projectR
 
 export async function dev_move_path(input = {}, options = {}) {
   validateMovePathInput(input);
+  const dependencies = writeDependencies(options);
   const context = await resolveMutationContext(input, options);
   const sourcePath = resolveDevelopmentPatchPath(input.sourcePath, "sourcePath", context.root);
   const destinationPath = resolveDevelopmentPatchPath(input.destinationPath, "destinationPath", context.root);
@@ -932,7 +1015,7 @@ export async function dev_move_path(input = {}, options = {}) {
     }
     const sourceRelativePath = normalizeDevelopmentPath(context.root, sourcePath);
     const destinationRelativePath = normalizeDevelopmentPath(context.root, destinationPath);
-    const journalOperation = await beginDevJournalOperation({
+    const journalOperation = await dependencies.begin({
       operation_type: "filesystem_move",
       tool_name: "dev_move_path",
       workstream_id: context.workstream_id,
@@ -957,6 +1040,7 @@ export async function dev_move_path(input = {}, options = {}) {
     try {
     let destinationLinked = false;
     try {
+      await dependencies.authorize();
       await link(sourcePath, destinationPath);
       destinationLinked = true;
       const destinationInfo = await assertExistingSafePath(destinationPath, "destinationPath", context.root);
@@ -987,7 +1071,7 @@ export async function dev_move_path(input = {}, options = {}) {
     }
 
     try {
-      await completeDevJournalOperation(journalOperation.operation_id, {
+      await dependencies.complete(journalOperation.operation_id, {
         targets: [
           {
             path: sourceRelativePath,
@@ -1007,7 +1091,7 @@ export async function dev_move_path(input = {}, options = {}) {
         result: { moved: true, after_sha256: beforeSha256 },
       });
     } catch (error) {
-      await markDevJournalDegraded(`dev_move_path terminal append failed: ${error.message}`, journalOperation?.operation_id);
+      await dependencies.markDegraded(`dev_move_path terminal append failed: ${error.message}`, journalOperation?.operation_id);
       const provenanceError = new Error(`dev_move_path effect completed but provenance terminal append failed: ${error.message}`);
       provenanceError.code = "JOURNAL_TERMINAL_APPEND_FAILED";
       throw provenanceError;
@@ -1031,7 +1115,7 @@ export async function dev_move_path(input = {}, options = {}) {
         captureDevArtifactState(context.root, destinationRelativePath).catch(() => null),
       ]);
       try {
-        await failDevJournalOperation(journalOperation.operation_id, {
+        await dependencies.fail(journalOperation.operation_id, {
           targets: [
             {
               path: sourceRelativePath,
@@ -1055,12 +1139,12 @@ export async function dev_move_path(input = {}, options = {}) {
           },
         });
       } catch (journalError) {
-        await markDevJournalDegraded(`dev_move_path failure terminal append failed: ${journalError.message}`, journalOperation?.operation_id);
+        await dependencies.markDegraded(`dev_move_path failure terminal append failed: ${journalError.message}`, journalOperation?.operation_id);
         throw new Error(`dev_move_path failed and provenance terminal append failed: ${journalError.message}`);
       }
       throw error;
     }
-  });
+  }, dependencies);
   return attachMutationContext(result, context);
 }
 
